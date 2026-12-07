@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: robofosbo
+  labels:
+    app.kubernetes.io/name: robofosbo
+spec:
+  replicas: 1
+  # Sharing a Telegram token between two pollers breaks getUpdates.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: robofosbo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: robofosbo
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets:
+        - name: robofosbo-ghcr
+      containers:
+        - name: foscbot
+          image: ghcr.io/linuxct/robofosbo:latest
+          imagePullPolicy: Always
+          envFrom:
+            - secretRef:
+                name: robofosbo-env
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: state
+              mountPath: /data
+            - name: rules
+              mountPath: /etc/robofosbo
+              readOnly: true
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: robofosbo-data
+        - name: rules
+          configMap:
+            name: robofosbo-rules
+            optional: true

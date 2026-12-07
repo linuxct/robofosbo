@@ -1,0 +1,14 @@
+services:
+  foscbot:
+    build: .
+    env_file: .env
+    volumes:
+      - foscbot-data:/data
+    restart: unless-stopped
+    stop_grace_period: 25s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  foscbot-data:

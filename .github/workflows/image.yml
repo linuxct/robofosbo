@@ -1,0 +1,145 @@
+name: Container image
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name != 'push' || !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push each revision
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          revisions=$(jq -er --arg head "$GITHUB_SHA" '[.commits[]?.id, $head] | unique[]' "$GITHUB_EVENT_PATH")
+          failed=0
+          while IFS= read -r revision; do
+            if ! git checkout --detach "$revision"; then
+              failed=1
+              continue
+            fi
+            commit=$(git rev-parse HEAD)
+            if ! docker buildx build \
+              --platform "linux/$ARCH" \
+              --build-arg "FOSCBOT_REVISION=$commit" \
+              --label "org.opencontainers.image.revision=$commit" \
+              --tag "$image:sha-$commit-$ARCH" \
+              --push .; then
+              failed=1
+            fi
+          done <<< "$revisions"
+          if (( failed != 0 )); then exit "$failed"; fi
+      - name: Smoke-test the native head image
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          commit=$(git rev-parse "$GITHUB_SHA^{commit}")
+          docker run --rm --platform "linux/$ARCH" --network none --read-only \
+            --cap-drop=ALL --security-opt no-new-privileges --volume /data \
+            --env "EXPECTED_REVISION=$commit" \
+            --entrypoint sh "$image:sha-$commit-$ARCH" -ec '
+              test "$(id -u):$(id -g)" = 10001:10001
+              test -w /data
+              test -s /app/assets/megatron_cbt_experience.mp4
+              test -s /usr/share/doc/foscbot/LICENSE
+              test "$(foscbot --version | tail -n 1)" = "Build: $EXPECTED_REVISION"
+              if foscbot > /data/boot-check 2>&1; then exit 1; fi
+              grep -q "set TELEGRAM_TOKEN" /data/boot-check
+            '
+
+  publish:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-architecture images
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          revisions=$(jq -er --arg head "$GITHUB_SHA" '[.commits[]?.id, $head] | unique[]' "$GITHUB_EVENT_PATH")
+          failed=0
+          if [[ "$BUILD_RESULT" != success ]]; then failed=1; fi
+          while IFS= read -r revision; do
+            if commit=$(git rev-parse "$revision^{commit}") && \
+                docker buildx imagetools create --tag "$image:sha-$commit" \
+                  "$image:sha-$commit-amd64" "$image:sha-$commit-arm64"; then
+              printf -- '- `%s:sha-%s`\n' "$image" "$commit" >> "$GITHUB_STEP_SUMMARY"
+            else
+              failed=1
+            fi
+          done <<< "$revisions"
+          exit "$failed"
+
+  latest:
+    needs: publish
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ghcr-default-branch-image
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote the current default branch head
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo 'Default branch moved; leaving latest unchanged.'
+            exit 0
+          fi
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          docker buildx imagetools create --tag "$image:latest" "$image:sha-$GITHUB_SHA"

@@ -1,0 +1,17 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: robofosbo
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/linuxct/robofosbo.git
+    targetRevision: main
+    path: deploy/k3s
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: robofosbo
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
