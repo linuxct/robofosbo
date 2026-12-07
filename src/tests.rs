@@ -589,6 +589,10 @@ async fn banter_is_chat_scoped_and_direct_calls_bypass_canned_replies() -> Resul
             assert_eq!(messages.len(), 2);
         }
     }
+    let cross_speaker = requests[2]["messages"].as_array().unwrap();
+    let prior: Value = serde_json::from_str(cross_speaker[1]["content"].as_str().unwrap())?;
+    assert_eq!(prior["request"], "Fosbo, bad bot, you truly suck.");
+    assert_eq!(cross_speaker[2]["role"], "assistant");
     let history = requests[9]["messages"].as_array().unwrap();
     assert_eq!(history.len(), 4);
     assert_eq!(history[1], requests[6]["messages"][1]);
@@ -759,12 +763,20 @@ async fn personal_facts_are_private_to_the_author_and_chat_and_can_be_erased() -
     };
     let own: Value = serde_json::from_str(own["messages"][1]["content"].as_str().unwrap())?;
     assert_eq!(own["author_memory"]["facts"], json!(["I prefer Fedora."]));
-    for request in [stranger, other, ask, after_erase] {
+    for request in [stranger, other, ask] {
         let messages = request["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
         let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap())?;
         assert!(input.get("author_memory").is_none());
     }
+    let remaining = after_erase["messages"].as_array().unwrap();
+    assert_eq!(remaining.len(), 4);
+    let public: Value = serde_json::from_str(remaining[1]["content"].as_str().unwrap())?;
+    assert_eq!(
+        public["request"],
+        "Fosbo, what does the other member prefer?"
+    );
+    assert!(!after_erase.to_string().contains("I prefer Fedora."));
     Ok(())
 }
 
@@ -773,6 +785,89 @@ fn topic_update(id: i64, chat: i64, sender: i64, topic: i64, text: &str) -> Upda
     m["message_thread_id"] = json!(topic);
     m["is_topic_message"] = json!(true);
     update(id, m)
+}
+
+#[tokio::test]
+async fn group_context_follows_the_topic_across_authors_until_idle() -> Result<()> {
+    let (bot, peer) = setup_with_ai(true).await?;
+    let (chat, thread) = (-40, 10);
+    bot.state.set_mode(chat, Mode::Ambient, false)?;
+    let rule = "fosbo when asked a question followed by based just respond with based";
+    let question = "Are you the foscbot? based";
+    bot.handle(topic_update(1, chat, 7, thread, rule)).await?;
+    bot.handle(topic_update(
+        2,
+        chat,
+        7,
+        thread,
+        "fosbo are you based? based",
+    ))
+    .await?;
+
+    let quote = |id, author| {
+        let mut m = message(id, chat, author, question);
+        m["message_thread_id"] = json!(thread);
+        m["is_topic_message"] = json!(true);
+        m["reply_to_message"] =
+            json!({"message_id": 88, "from": {"id": 88, "is_bot": true}, "text": "based"});
+        update(id, m)
+    };
+    bot.handle(quote(3, 7)).await?;
+
+    let minute = Duration::from_secs(60);
+    tokio::time::pause();
+    tokio::time::advance(14 * minute).await;
+    bot.handle(topic_update(4, chat, 8, thread, "I'm still here."))
+        .await?;
+    tokio::time::advance(2 * minute).await;
+    tokio::time::resume();
+    bot.handle(quote(5, 8)).await?;
+    let direct = "fosbo are you the foscbot? based";
+    bot.handle(topic_update(6, chat, 8, thread, direct)).await?;
+    bot.handle(topic_update(7, chat, 8, thread + 1, direct))
+        .await?;
+
+    tokio::time::pause();
+    tokio::time::advance(15 * minute).await;
+    tokio::time::resume();
+    bot.handle(quote(8, 8)).await?;
+
+    let calls = peer.calls.lock().unwrap();
+    let requests: Vec<_> = calls
+        .iter()
+        .filter(|call| call.method == "completion")
+        .map(|call| {
+            call.json()["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let [
+        _,
+        _,
+        own_quote,
+        other_quote,
+        addressed,
+        other_topic,
+        after_idle,
+    ] = requests.as_slice()
+    else {
+        panic!("expected seven addressed replies, got {}", requests.len());
+    };
+    for quote in [own_quote, other_quote] {
+        assert_eq!(quote[0]["request"], rule);
+        assert_eq!(quote.last().unwrap()["quoted_message"], "based");
+    }
+    assert_eq!(addressed[0]["request"], rule);
+    assert_eq!(addressed.last().unwrap()["request"], direct);
+    assert_eq!(other_topic.len(), 1);
+    assert_eq!(after_idle.len(), 1);
+    assert_eq!(after_idle[0]["quoted_message"], "based");
+    Ok(())
 }
 
 #[tokio::test]
@@ -1009,6 +1104,11 @@ async fn fosbo_remembers_opinions_with_consent_and_scopes_personal_tone() -> Res
         ])
     );
     assert_eq!(stranger["messages"].as_array().unwrap().len(), 2);
+    let stranger_prompt: Value = serde_json::from_str(content(&stranger["messages"][1]))?;
+    let public = &stranger_prompt["recent_group_requests"][0];
+    assert_eq!(public["request"], "Fosbo, what should I try next?");
+    assert!(public.get("author_profile").is_none());
+    assert!(public.get("author_memory").is_none());
     let remaining: Value = serde_json::from_str(content(&reset["messages"][1]))?;
     assert_eq!(remaining["request"], "Fosbo, and what should I try?");
     for (reply, personalized, gremlin, villain) in [
@@ -1379,7 +1479,7 @@ async fn queued_ai_replies_keep_chat_order_while_another_chat_makes_progress() -
     let inbox = Arc::new(Inbox::open(Path::new(":memory:"), 88)?);
     let (tx, rx) = mpsc::channel(8);
     let permits = Arc::new(Semaphore::new(4));
-    let mut follow = message(2, 321, 7, "Remind me of the package name");
+    let mut follow = message(2, 321, 8, "Remind me of the package name");
     follow["reply_to_message"] = json!({"message_id": 88, "from": {"id": 88, "is_bot": true}, "text": "Rate the input with a dry joke."});
     let raw = vec![
         json!({"update_id": 1, "message": message(1, 321, 7, "Fosbo, remember the package name: clam")}),
@@ -1413,6 +1513,8 @@ async fn queued_ai_replies_keep_chat_order_while_another_chat_makes_progress() -
     let prior: Value = serde_json::from_str(history[1]["content"].as_str().unwrap())?;
     assert_eq!(prior["request"], "Fosbo, remember the package name: clam");
     assert_eq!(history[2]["content"], "Rate the input with a dry joke.");
+    let quoted: Value = serde_json::from_str(history[3]["content"].as_str().unwrap())?;
+    assert_eq!(quoted["quoted_message"], "Rate the input with a dry joke.");
     let replies: Vec<_> = calls
         .iter()
         .filter(|call| call.method == "sendMessage")

@@ -149,7 +149,7 @@ static HELP: LazyLock<String> = LazyLock::new(|| {
         "Banter and the villain voice are on by default. Use /banter off to disable banter; /corrupt off changes only your own replies. ",
         "/setunhinged on makes every generated reply chaotic, including ordinary questions. /setunhinged off restores the usual voice without changing chat memory. ",
         "Use /repeat joder 3 times to copy ordinary swear words without AI, even when the chat is silenced. ",
-        "Mention Fosbo or reply to me for chat context. The group sets the tone; your personal profile stays secondary. /ask is standalone. ",
+        "Mention Fosbo or reply to me for chat context. Recent dialogue is shared within the topic and expires after 15 minutes without a message. Your personal profile stays private. /ask is standalone. ",
         "Two members can chant the same ordinary swear at me to start a loop. Use /reset to break it and clear recent context, without erasing saved facts. ",
         "Tell Fosbo “your name is Chafa” or “remember that game night is Thursday” to save facts for this chat. ",
         "Fosbo learns from messages you send it and keeps that memory in this chat. Say “Fosbo, remember that I prefer Fedora” to save your own fact immediately. ",
@@ -225,6 +225,10 @@ impl Bot {
         {
             return Ok(());
         }
+        self.conversation.note_activity(Scope {
+            chat_id: m.chat.id,
+            thread_id: m.thread(),
+        });
         let (text, entities) = m.text_and_entities();
         let username = self.me.username.as_deref().unwrap_or_default();
         if text.starts_with('/') {
