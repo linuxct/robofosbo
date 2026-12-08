@@ -1,10 +1,10 @@
 use anyhow::Result;
 use rusqlite::{
-    Connection, OptionalExtension, Row, params,
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params,
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 
-use super::State;
+use super::{MAX_NOTE_BYTES, State};
 
 pub(crate) const LIMIT: i64 = 128;
 
@@ -13,6 +13,7 @@ pub(crate) enum Kind {
     Reminder,
     Fact,
     Replay,
+    Note,
 }
 
 impl Kind {
@@ -21,6 +22,7 @@ impl Kind {
             Self::Reminder => "reminder",
             Self::Fact => "fact",
             Self::Replay => "replay",
+            Self::Note => "note",
         }
     }
 }
@@ -31,6 +33,7 @@ impl FromSql for Kind {
             "reminder" => Ok(Self::Reminder),
             "fact" => Ok(Self::Fact),
             "replay" => Ok(Self::Replay),
+            "note" => Ok(Self::Note),
             _ => Err(FromSqlError::InvalidType),
         }
     }
@@ -45,6 +48,7 @@ pub(crate) struct Item {
     pub(crate) payload: String,
     pub(crate) due_at: Option<i64>,
     pub(crate) ready_at: Option<i64>,
+    pub(crate) legacy_slot: Option<i64>,
 }
 
 impl Item {
@@ -57,6 +61,7 @@ impl Item {
             payload: row.get(4)?,
             due_at: row.get(5)?,
             ready_at: row.get(6)?,
+            legacy_slot: row.get(7)?,
         })
     }
 }
@@ -86,22 +91,57 @@ pub(crate) enum Capture {
     Saved(i64),
 }
 
-pub(super) fn create_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS memory_items (
+fn create_items(db: &Connection, table: &str) -> Result<()> {
+    db.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             chat_id INTEGER NOT NULL,
             thread_id INTEGER,
-            kind TEXT NOT NULL CHECK (kind IN ('reminder', 'fact', 'replay')),
+            kind TEXT NOT NULL CHECK (kind IN ('reminder', 'fact', 'replay', 'note')),
             payload TEXT NOT NULL,
             due_at INTEGER,
             ready_at INTEGER,
+            legacy_slot INTEGER,
             UNIQUE (chat_id, id),
             CHECK (ready_at IS NULL OR due_at IS NOT NULL),
-            CHECK (kind = 'reminder' OR (due_at IS NULL AND ready_at IS NULL))
-        ) STRICT;
-        CREATE INDEX IF NOT EXISTS memory_ready ON memory_items (ready_at, id)
+            CHECK (kind = 'reminder' OR (due_at IS NULL AND ready_at IS NULL)),
+            CHECK (kind != 'note' OR octet_length(payload) <= {MAX_NOTE_BYTES}),
+            CHECK (legacy_slot IS NULL OR (kind = 'note' AND legacy_slot > 0))
+        ) STRICT;"
+    ))?;
+    Ok(())
+}
+
+pub(super) fn create_tables(db: &Transaction<'_>) -> Result<()> {
+    let upgrade = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_items')
+            AND NOT EXISTS (SELECT 1 FROM pragma_table_info('memory_items') WHERE name = 'legacy_slot')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if upgrade {
+        create_items(db, "memory_items_upgrade")?;
+        // Carry over the old AUTOINCREMENT high-water mark, including deleted rows' IDs.
+        db.execute_batch(
+            "INSERT INTO memory_items_upgrade (id, chat_id, thread_id, kind, payload, due_at, ready_at)
+            SELECT id, chat_id, thread_id, kind, payload, due_at, ready_at FROM memory_items;
+            DELETE FROM sqlite_sequence WHERE name = 'memory_items_upgrade';
+            UPDATE sqlite_sequence SET name = 'memory_items_upgrade' WHERE name = 'memory_items';
+            DROP TABLE memory_items;
+            ALTER TABLE memory_items_upgrade RENAME TO memory_items;",
+        )?;
+    } else {
+        create_items(db, "memory_items")?;
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS memory_ready ON memory_items (ready_at, id)
             WHERE kind = 'reminder' AND ready_at IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS memory_legacy_slot ON memory_items (chat_id, legacy_slot)
+            WHERE legacy_slot IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS chat_nicknames (
+            chat_id INTEGER PRIMARY KEY,
+            nickname TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS memory_messages (
             chat_id INTEGER NOT NULL,
             message_id INTEGER NOT NULL,
@@ -125,12 +165,27 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
             ON memory_pending (chat_id, user_id, thread_id IS NOT NULL, coalesce(thread_id, 0));
         CREATE INDEX IF NOT EXISTS memory_pending_expiry ON memory_pending (expires_at);",
     )?;
+    let legacy_notes = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'chat_memory')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if legacy_notes {
+        db.execute_batch(
+            "INSERT INTO chat_nicknames (chat_id, nickname)
+            SELECT chat_id, text FROM chat_memory WHERE slot = 0;
+            INSERT INTO memory_items (chat_id, kind, payload, legacy_slot)
+            SELECT chat_id, 'note', text, slot FROM chat_memory WHERE slot > 0 ORDER BY chat_id, slot;
+            DROP TABLE chat_memory;",
+        )?;
+    }
     Ok(())
 }
 
 pub(super) fn reset(db: &Connection, chat: i64) -> Result<()> {
     db.execute("DELETE FROM memory_items WHERE chat_id = ?1", [chat])?;
     db.execute("DELETE FROM memory_pending WHERE chat_id = ?1", [chat])?;
+    db.execute("DELETE FROM chat_nicknames WHERE chat_id = ?1", [chat])?;
     Ok(())
 }
 
@@ -139,7 +194,24 @@ pub(super) fn migrate(db: &Connection, old: i64, new: i64) -> Result<()> {
     db.execute("DELETE FROM memory_messages WHERE chat_id = ?1", [old])?;
     db.execute("DELETE FROM memory_pending WHERE chat_id = ?1", [old])?;
     db.execute(
-        "UPDATE memory_items SET chat_id = ?2 WHERE chat_id = ?1",
+        "INSERT INTO chat_nicknames (chat_id, nickname)
+        SELECT ?2, nickname FROM chat_nicknames WHERE chat_id = ?1
+        ON CONFLICT (chat_id) DO NOTHING",
+        params![old, new],
+    )?;
+    db.execute("DELETE FROM chat_nicknames WHERE chat_id = ?1", [old])?;
+    db.execute(
+        "DELETE FROM memory_items AS source WHERE source.chat_id = ?1 AND source.kind = 'note'
+            AND EXISTS (SELECT 1 FROM memory_items AS dest
+                WHERE dest.chat_id = ?2 AND dest.kind = 'note' AND dest.payload = source.payload)",
+        params![old, new],
+    )?;
+    db.execute(
+        "UPDATE memory_items AS source SET chat_id = ?2,
+            legacy_slot = CASE WHEN EXISTS (SELECT 1 FROM memory_items AS dest
+                WHERE dest.chat_id = ?2 AND dest.legacy_slot = source.legacy_slot)
+                THEN NULL ELSE source.legacy_slot END
+        WHERE source.chat_id = ?1",
         params![old, new],
     )?;
     db.execute(
@@ -189,6 +261,34 @@ fn delete_pending(db: &Connection, chat: i64, thread: Option<i64>, user: i64) ->
 }
 
 impl State {
+    pub(crate) fn remember_note(&self, chat: i64, text: &str) -> Result<Option<i64>> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .prepare_cached(
+                "SELECT id FROM memory_items WHERE chat_id = ?1 AND kind = 'note' AND payload = ?2
+                ORDER BY id LIMIT 1",
+            )?
+            .query_row(params![chat, text], |row| row.get(0))
+            .optional()?;
+        let saved = match existing {
+            Some(id) => Some(id),
+            None => insert_item(&tx, chat, None, Kind::Note, text, None)?,
+        };
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub(crate) fn forget_legacy_note(&self, chat: i64, slot: i64) -> Result<Option<i64>> {
+        let db = self.0.lock().unwrap();
+        Ok(db
+            .prepare_cached(
+                "DELETE FROM memory_items WHERE chat_id = ?1 AND legacy_slot = ?2 RETURNING id",
+            )?
+            .query_row(params![chat, slot], |row| row.get(0))
+            .optional()?)
+    }
+
     pub(crate) fn save_item(
         &self,
         chat: i64,
@@ -206,6 +306,16 @@ impl State {
 
     pub(crate) fn bind_memory_message(&self, chat: i64, id: i64, message_id: i64) -> Result<()> {
         bind_message(&self.0.lock().unwrap(), chat, id, message_id)
+    }
+
+    pub(crate) fn linked_memory_id(&self, chat: i64, message_id: i64) -> Result<Option<i64>> {
+        let db = self.0.lock().unwrap();
+        Ok(db
+            .prepare_cached(
+                "SELECT item_id FROM memory_messages WHERE chat_id = ?1 AND message_id = ?2",
+            )?
+            .query_row(params![chat, message_id], |row| row.get(0))
+            .optional()?)
     }
 
     pub(crate) fn forget_item(&self, chat: i64, id: i64) -> Result<bool> {
@@ -243,7 +353,7 @@ impl State {
     pub(crate) fn list_items(&self, chat: i64, offset: i64, limit: i64) -> Result<Vec<Item>> {
         let db = self.0.lock().unwrap();
         let mut stmt = db.prepare_cached(
-            "SELECT id, chat_id, thread_id, kind, payload, due_at, ready_at
+            "SELECT id, chat_id, thread_id, kind, payload, due_at, ready_at, legacy_slot
             FROM memory_items WHERE chat_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
         )?;
         Ok(stmt
@@ -255,7 +365,7 @@ impl State {
         let db = self.0.lock().unwrap();
         Ok(db
             .prepare_cached(
-                "SELECT id, chat_id, thread_id, kind, payload, due_at, ready_at
+                "SELECT id, chat_id, thread_id, kind, payload, due_at, ready_at, legacy_slot
                 FROM memory_items WHERE chat_id = ?1 AND kind = ?2 ORDER BY random() LIMIT 1",
             )?
             .query_row(params![chat, kind.name()], Item::read)
@@ -288,7 +398,7 @@ impl State {
         let db = self.0.lock().unwrap();
         Ok(db
             .prepare_cached(
-                "SELECT id, chat_id, thread_id, kind, payload, due_at, ready_at FROM memory_items
+                "SELECT id, chat_id, thread_id, kind, payload, due_at, ready_at, legacy_slot FROM memory_items
                 WHERE kind = 'reminder' AND ready_at IS NOT NULL ORDER BY ready_at, id LIMIT 1",
             )?
             .query_row([], Item::read)

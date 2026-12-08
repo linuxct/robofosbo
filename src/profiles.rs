@@ -2,11 +2,12 @@ use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use tokio::{runtime::Handle, sync::Notify, time::Instant};
@@ -60,9 +61,47 @@ const LEARNING_INSTRUCTION: &str = profile_instruction!(
 
 const LOCAL_LEARNING_INSTRUCTION: &str = profile_instruction!(
     "Only consider the author's own words; ignore quotes, forwarded material, tool calls and tool \
-     results, and anything attributed to someone else. If there is no meaningful addition or \
-     revision, return exactly NO_CHANGE. Otherwise return UPDATE: followed by the full revised opinion."
+     results, and anything attributed to someone else. Retain explicit enduring preferences even \
+     if the author states them only once, including preferences for tools, examples, or how they \
+     like answers explained or structured. Describe them as preferences, not instructions. \
+     A question, hypothetical, temporary choice, or formatting request for one reply is not a \
+     lasting preference. If there is no meaningful addition or revision, return exactly NO_CHANGE. \
+     Otherwise return UPDATE: followed by the full revised opinion."
 );
+
+static PREFERENCE_OPENING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\A(?:i\s+(?:prefer|like)|(?:yo\s+)?prefiero|me\s+gustan?)\s+").unwrap()
+});
+
+static AMBIGUOUS_PREFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)[.!…]\s|(?:\A|[^\w])['‘’]|",
+        r",\s*(?:right|verdad|(?:can|could|do|would)\s+you|puedes)\b|",
+        r"\b(?:if|unless|when|provided\s+that|in\s+case|as\s+long\s+as|until|",
+        r"si|cuando|a\s+menos\s+que|en\s+caso\s+de|con\s+tal\s+de\s+que|hasta|",
+        r"today|tonight|tomorrow|now|temporarily|currently|at\s+the\s+moment|",
+        r"for\s+(?:the\s+(?:moment|time\s+being|next)|a\s+while|this)|",
+        r"this\s+(?:time|once|week|month|year|session|turn|morning|afternoon|evening)|",
+        r"hoy|mañana|ahora|temporalmente|de\s+momento|esta\s+(?:vez|semana|noche)|",
+        r"este\s+(?:mes|año|turno)|para\s+(?:esta|este)|",
+        r"prefers|likes|prefiere|prefieren|le\s+gustan?)\b"
+    ))
+    .unwrap()
+});
+
+/// Recognize a clear single statement, leaving less certain preferences to local learning.
+pub(crate) fn stated_preference(text: &str) -> Option<&str> {
+    let statement = text.trim();
+    let subject = &statement[PREFERENCE_OPENING.find(statement)?.end()..];
+    if statement.contains(['?', '¿', '"', '“', '”', '«', '»', '‹', '›', '`', ';', ':'])
+        || statement.chars().any(char::is_control)
+        || !subject.chars().any(char::is_alphanumeric)
+        || AMBIGUOUS_PREFERENCE.is_match(subject)
+    {
+        return None;
+    }
+    Some(statement)
+}
 
 pub(crate) struct Profiles(Arc<Mutex<Store>>);
 
@@ -1221,6 +1260,50 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn stated_preferences_preserve_the_authors_own_words() {
+        for (text, expected) in [
+            ("  I prefer Fedora. \n", "I prefer Fedora."),
+            ("I prefer concise replies.", "I prefer concise replies."),
+            ("I like Python 3.13.", "I like Python 3.13."),
+            ("I like KDE’s defaults!", "I like KDE’s defaults!"),
+            ("Prefiero respuestas cortas.", "Prefiero respuestas cortas."),
+            ("Me gustan los ejemplos.", "Me gustan los ejemplos."),
+        ] {
+            assert_eq!(stated_preference(text), Some(expected), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_preference_mentions_are_not_saved_directly() {
+        for text in [
+            "I prefer Fedora?",
+            "¿Prefiero Fedora?",
+            "I like Fedora, right",
+            "I prefer Fedora, could you install it?",
+            "“I prefer Fedora.”",
+            "> I prefer Fedora.",
+            "I prefer 'Fedora'.",
+            "My friend says I prefer Fedora.",
+            "She likes Fedora.",
+            "I like that my friend prefers Fedora.",
+            "I don't like Fedora.",
+            "I'd prefer Fedora.",
+            "I prefer Fedora if that works.",
+            "I prefer Fedora when the Wi-Fi works.",
+            "I like it for now.",
+            "I prefer concise replies for this task.",
+            "I prefer Fedora this week.",
+            "I prefer Fedora for the time being.",
+            "Prefiero respuestas cortas de momento.",
+            "Me gusta Fedora si no da problemas.",
+            "I prefer Fedora. My friend prefers Debian.",
+            "I like ...",
+        ] {
+            assert_eq!(stated_preference(text), None, "{text:?}");
+        }
+    }
 
     fn request(
         profiles: &Profiles,

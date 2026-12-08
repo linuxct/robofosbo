@@ -109,6 +109,13 @@ async fn peer(
                 )
                 .into_response();
             }
+            if request["memories"].is_array() {
+                let decision = manual_memory::inferred_forget(&request);
+                return axum::Json(
+                    json!({"choices": [{"message": {"content": decision.to_string()}}]}),
+                )
+                .into_response();
+            }
             if request["memory_inventory"].is_array() {
                 let copy = manual_memory::inferred_inventory(&request);
                 return axum::Json(
@@ -356,7 +363,11 @@ async fn slash_commands_without_entities_still_apply_chat_changes() -> Result<()
     assert_eq!(text_for(3), None);
     assert_eq!(text_for(4), None);
     assert_eq!(text_for(5), Some("Yapping is on in this chat."));
-    assert!(text_for(8).unwrap().contains("1. The printer is haunted."));
+    assert!(
+        text_for(8)
+            .unwrap()
+            .contains("m1 — Note: The printer is haunted.")
+    );
     let status = text_for(11).unwrap();
     assert!(status.contains(&format!("Build: {}", crate::BUILD_REVISION)));
     assert!(status.contains("Yapping: false"));
@@ -709,7 +720,7 @@ async fn explicitly_saved_memory_applies_to_members_of_only_this_chat() -> Resul
         (other, 8, "Fosbo, what do you remember?"),
         (chat, 8, "/ask what do you remember?"),
         (chat, 8, "/memory"),
-        (chat, 8, "/memory forget 1"),
+        (chat, 8, "/memory forget m1"),
         (chat, 8, "Chafa, what's left in memory?"),
         (chat, 7, "/conversation off"),
         (chat, 8, "Chafa, what is your name?"),
@@ -736,7 +747,7 @@ async fn explicitly_saved_memory_applies_to_members_of_only_this_chat() -> Resul
         list["text"]
             .as_str()
             .unwrap()
-            .starts_with("Nickname: Chafa\n1. game night is Thursday.")
+            .contains("name — Nickname (Chafa)\nm1 — Note: game night is Thursday.")
     );
     let reply_to = |id| {
         calls
@@ -797,6 +808,11 @@ async fn personal_facts_are_private_to_the_author_and_chat_and_can_be_erased() -
     let other = -41;
     for (number, (chat, sender, text)) in [
         (chat, 8, "Fosbo, remember that I prefer Fedora."),
+        (
+            chat,
+            8,
+            "Fosbo, I prefer commands with a short explanation.",
+        ),
         (chat, 8, "Fosbo, which distro do I prefer?"),
         (chat, 7, "Fosbo, what does the other member prefer?"),
         (other, 8, "Fosbo, which distro do I prefer?"),
@@ -822,7 +838,13 @@ async fn personal_facts_are_private_to_the_author_and_chat_and_can_be_erased() -
         panic!("expected five direct requests, got {}", requests.len());
     };
     let own: Value = serde_json::from_str(own["messages"][1]["content"].as_str().unwrap())?;
-    assert_eq!(own["author_memory"]["facts"], json!(["I prefer Fedora."]));
+    assert_eq!(
+        own["author_memory"]["facts"],
+        json!([
+            "I prefer Fedora.",
+            "I prefer commands with a short explanation."
+        ])
+    );
     for request in [stranger, other, ask] {
         let messages = request["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
@@ -837,6 +859,11 @@ async fn personal_facts_are_private_to_the_author_and_chat_and_can_be_erased() -
         "Fosbo, what does the other member prefer?"
     );
     assert!(!after_erase.to_string().contains("I prefer Fedora."));
+    assert!(
+        !after_erase
+            .to_string()
+            .contains("commands with a short explanation")
+    );
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+pub(crate) mod forget;
 mod intent;
 mod media;
 
@@ -53,26 +54,15 @@ Return only JSON: {"opening":"one short line","entries":[["exact input ID","one 
 static SAVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)^(?:please\s+|por favor\s+)?(?:save (?:this|it)|remember this|guarda (?:esto|eso)|gu[aá]rdalo|recuerda esto)(?:(?:[ \t]*:[ \t]*|[ \t]*\r?\n)(.+)|[\s!.?]*)$").unwrap()
 });
-static FORGET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?ix)^(?:(?:please|por\ favor)[,\s]+)?(?:(?:can|could|would)\s+you\s+)?(?:
-        (?:forget(?:\s+about)?|delete|remove|cancel)\s+
-            (?:(?:this|that|the)(?:\s+(?:one|memory|reminder|message|item|fact|birthday))?|it)
-        | (?:olvida|olv[ií]date\s+de|borra|cancela)\s+
-            (?:esto|eso|(?:este|el)\s+recordatorio|(?:esta|la)\s+memoria)
-    )(?:[,\s]+(?:please|por\ favor))?[\s!.?]*$",
-    )
-    .unwrap()
-});
 static MANUAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?ix)^(?:(?:please|por\ favor)[,\s]+)?(?:(?:can|could|would)\s+you\s+)?(?:remember|remind|save|keep\s+(?:in\s+mind|a\s+note)|recuerda|recu[eé]rdame|acu[eé]rdate|av[ií]same|guarda|gu[aá]rdame|anota)\b").unwrap()
 });
 static RECALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)^[¿¡\s]*(?:(?:please|por\ favor)[,\s]+)?(?:(?:can|could|would)\s+you\s+)?(?:
-            what\s+(?:do\s+you\s+(?:remember|have\s+saved)|have\s+you\s+(?:saved|remembered)|are\s+(?:your|our|the)\s+(?:saved\s+)?memories|memories\s+do\s+you\s+have(?:\s+saved)?)
+            what\s+(?:do\s+you\s+(?:remember|have\s+saved)|have\s+you\s+(?:saved|remembered)|are\s+(?:your|our|the)\s+(?:saved\s+)?(?:memories|notes)|(?:memories|notes)\s+do\s+you\s+have(?:\s+saved)?)
             |what(?:\s+is|['’]s)\s+(?:saved|(?:left\s+)?in\s+(?:your\s+)?memory)
-            |(?:list|show|tell)\s+(?:me\s+)?(?:what\s+you\s+(?:remember|have\s+saved)|what(?:\s+is|['’]s)\s+saved|(?:about\s+|all\s+)?(?:your\s+|our\s+|the\s+)?(?:saved\s+)?memories)
+            |(?:list|show|tell)\s+(?:me\s+)?(?:what\s+you\s+(?:remember|have\s+saved)|what(?:\s+is|['’]s)\s+saved|(?:about\s+|all\s+)?(?:your\s+|our\s+|the\s+)?(?:saved\s+)?(?:memories|notes))
             |(?P<es>qu[eé]\s+(?:recuerdas|has\s+guardado|tienes\s+guardado|tienes\s+en\s+memoria|(?:recuerdos|memorias)\s+tienes)
                 |(?:mu[eé]strame|lista|dime)\s+(?:tus\s+memorias|lo\s+que\s+recuerdas|lo\s+que\s+tienes\s+guardado))
         )(?:\s+(?:here|(?:about|in)\s+this\s+(?:chat|group)|aqu[ií]|en\s+este\s+(?:chat|grupo)))?[\s?!.,]*$",
@@ -81,7 +71,7 @@ static RECALL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(crate) enum Request<'a> {
-    Forget,
+    Forget(forget::Request<'a>),
     Save(Option<&'a str>),
     Recall(RecallQuestion<'a>),
     Infer(&'a str),
@@ -92,7 +82,7 @@ pub(crate) struct RecallQuestion<'a> {
     language: &'static str,
 }
 
-pub(crate) fn recognize(text: &str) -> Option<Request<'_>> {
+pub(crate) fn recognize(text: &str, replying: bool) -> Option<Request<'_>> {
     let text = text.trim();
     let unquoted = text
         .strip_prefix('"')
@@ -102,8 +92,8 @@ pub(crate) fn recognize(text: &str) -> Option<Request<'_>> {
                 .and_then(|quoted| quoted.strip_suffix('”'))
         })
         .unwrap_or(text);
-    if FORGET.is_match(unquoted) {
-        return Some(Request::Forget);
+    if let Some(forget) = forget::direct(text) {
+        return Some(Request::Forget(forget));
     }
     if let Some(save) = SAVE.captures(text).or_else(|| SAVE.captures(unquoted)) {
         let inline = save.get(1).map(|capture| capture.as_str());
@@ -119,7 +109,14 @@ pub(crate) fn recognize(text: &str) -> Option<Request<'_>> {
             },
         }));
     }
-    let trigger = MANUAL.find(text)?;
+    let Some(trigger) = MANUAL.find(text) else {
+        return forget::might_forget(text, replying).then_some(Request::Forget(
+            forget::Request::Describe {
+                text,
+                explicit: false,
+            },
+        ));
+    };
     // A bare "remember X?" asks for recall, not to change what is stored.
     if trigger.as_str().eq_ignore_ascii_case("remember") && text.ends_with('?') {
         return None;
@@ -130,7 +127,7 @@ pub(crate) fn recognize(text: &str) -> Option<Request<'_>> {
 pub(crate) enum Action {
     Store(Entry),
     QueueSave,
-    LegacyNote(String),
+    Note(String),
     Say(&'static str),
     Unavailable(ServiceError),
     Ignore,
@@ -152,6 +149,7 @@ impl Entry {
 pub(crate) enum Receipt {
     Reminder(String),
     Fact(String),
+    Note,
     Replay,
 }
 
@@ -164,6 +162,7 @@ impl Receipt {
                 "Filed a fact in this chat's memory.",
                 Some(fact.as_str()),
             ),
+            Self::Note => return Cow::Borrowed("Remembered in this chat."),
             Self::Replay => (
                 "replay",
                 "Stashed something away so it might make a surprise reappearance sometime.",
@@ -388,7 +387,7 @@ pub(crate) async fn interpret(
             })
         }
         Some(Intent::Save { text }) => return save(m, text.as_deref()),
-        Some(Intent::Note { text }) => Action::LegacyNote(text),
+        Some(Intent::Note { text }) => Action::Note(text),
         Some(Intent::Ignore) => Action::Ignore,
         Some(Intent::Clarify) | None => Action::Say(CLARIFY),
     })
@@ -418,20 +417,43 @@ fn mentions(request: &str, subject: &str) -> bool {
 }
 
 pub(crate) fn list(state: &State, chat: i64, page: i64) -> Result<String> {
-    let offset = (page - 1).saturating_mul(LIST_PAGE);
-    let items = state.list_items(chat, offset, LIST_PAGE + 1)?;
-    if items.is_empty() {
-        return Ok("No reminders, member facts, or replay items on this page.".into());
+    let (memories, has_more) = inventory(state, chat, page)?;
+    if memories.is_empty() {
+        return Ok(if page == 1 {
+            "No memories saved in this chat.".into()
+        } else {
+            "No saved memories on this page.".into()
+        });
     }
-    let mut list = format!("Manual memories in this chat (page {page}):\n");
-    for item in items.iter().take(LIST_PAGE as usize) {
-        ListedMemory::from_item(item)?.write(&mut list, None);
+    let mut list = format!("Saved memories in this chat (page {page}):\n");
+    for memory in &memories {
+        memory.write(&mut list, None);
     }
-    if items.len() > LIST_PAGE as usize {
+    if has_more {
         writeln!(list, "More: /memory items {}", page + 1).unwrap();
     }
-    list.push_str("Remove one with /memory forget m<number>.");
+    list.push_str("Remove one with /memory forget <ID>.");
     Ok(list)
+}
+
+fn inventory(state: &State, chat: i64, page: i64) -> Result<(Vec<ListedMemory>, bool)> {
+    let offset = (page - 1).saturating_mul(LIST_PAGE);
+    let items = state.list_items(chat, offset, LIST_PAGE + 1)?;
+    let nickname = if page == 1 {
+        state.nickname(chat)?
+    } else {
+        None
+    };
+    let has_more = items.len() > LIST_PAGE as usize;
+    let count = items.len().min(LIST_PAGE as usize);
+    let mut memories = Vec::with_capacity(count + usize::from(nickname.is_some()));
+    if let Some(name) = nickname {
+        memories.push(ListedMemory::nickname(&name));
+    }
+    for item in items.into_iter().take(count) {
+        memories.push(ListedMemory::from_item(item)?);
+    }
+    Ok((memories, has_more))
 }
 
 #[derive(Serialize)]
@@ -442,8 +464,9 @@ struct ListedMemory {
 }
 
 impl ListedMemory {
-    fn from_item(item: &Item) -> Result<Self> {
-        let (label, detail) = match item.kind {
+    fn from_item(item: Item) -> Result<Self> {
+        let (label, mut detail) = match item.kind {
+            Kind::Note => (Cow::Borrowed("Note"), item.payload),
             Kind::Reminder => {
                 let reminder: Reminder = serde_json::from_str(&item.payload)?;
                 let status = match (item.due_at, item.ready_at) {
@@ -454,7 +477,7 @@ impl ListedMemory {
                 (format!("Reminder ({status})").into(), reminder.text)
             }
             Kind::Fact => {
-                let fact = MemberFact::load(item)?;
+                let fact = MemberFact::load(&item)?;
                 (format!("Member fact ({})", fact.subject).into(), fact.fact)
             }
             Kind::Replay => {
@@ -465,12 +488,22 @@ impl ListedMemory {
                 )
             }
         };
-        Ok(Self::new(format!("m{}", item.id), label, detail))
+        if item.kind != Kind::Note {
+            detail.truncate(detail.floor_char_boundary(LIST_PREVIEW));
+        }
+        Ok(Self {
+            id: format!("m{}", item.id),
+            label,
+            detail,
+        })
     }
 
-    fn new(id: String, label: Cow<'static, str>, mut detail: String) -> Self {
-        detail.truncate(detail.floor_char_boundary(LIST_PREVIEW));
-        Self { id, label, detail }
+    fn nickname(name: &str) -> Self {
+        Self {
+            id: "name".into(),
+            label: format!("Nickname ({name})").into(),
+            detail: String::new(),
+        }
     }
 
     fn write(&self, out: &mut String, retelling: Option<&str>) {
@@ -549,24 +582,7 @@ pub(crate) async fn recall(
     chat: i64,
     question: RecallQuestion<'_>,
 ) -> Result<String> {
-    let shared = state.memory(chat)?;
-    let items = state.list_items(chat, 0, LIST_PAGE + 1)?;
-    let mut memories = Vec::with_capacity(
-        usize::from(shared.nickname.is_some()) + shared.notes.len() + items.len(),
-    );
-    if let Some(name) = shared.nickname {
-        memories.push(ListedMemory::new(
-            "name".into(),
-            format!("Nickname ({name})").into(),
-            String::new(),
-        ));
-    }
-    for (id, note) in shared.notes {
-        memories.push(ListedMemory::new(id.to_string(), "Note".into(), note));
-    }
-    for item in items.iter().take(LIST_PAGE as usize) {
-        memories.push(ListedMemory::from_item(item)?);
-    }
+    let (memories, has_more) = inventory(state, chat, 1)?;
     if memories.is_empty() {
         return Ok("My memory drawer for this chat is empty.".into());
     }
@@ -588,7 +604,7 @@ pub(crate) async fn recall(
             retelling.as_ref().map(|copy| copy.entries[index].1.trim()),
         );
     }
-    if items.len() > LIST_PAGE as usize {
+    if has_more {
         reply.push_str("\nMore saved items: /memory items 2");
     } else {
         reply.truncate(reply.trim_end().len());

@@ -75,6 +75,34 @@ pub(super) fn inferred_inventory(request: &Value) -> Value {
     json!({"opening": "The memory drawer creaked open.", "entries": entries})
 }
 
+pub(super) fn inferred_forget(request: &Value) -> Value {
+    let memories = request["memories"].as_array().unwrap();
+    assert!(
+        memories
+            .iter()
+            .all(|row| row["detail"] != "The other chat collects rubber ducks.")
+    );
+    let matching = |detail| memories.iter().find(|row| row["detail"] == detail).unwrap();
+    match request["request"].as_str().unwrap() {
+        "I don't need the oven reminder anymore" => {
+            json!({"type": "delete", "id": matching("Check the oven.")["id"]})
+        }
+        "Take that off the list, please" => {
+            assert_eq!(
+                request["reply_memory"],
+                matching("The printer is haunted.")["id"]
+            );
+            json!({"type": "delete", "id": request["reply_memory"]})
+        }
+        "get rid of the saved birthday" => json!({"type": "delete", "id": "m999"}),
+        "drop note m99 from the list" => {
+            json!({"type": "delete", "id": matching("The printer is haunted.")["id"]})
+        }
+        "don't delete the printer note" => json!({"type": "ignore"}),
+        other => panic!("unexpected forget interpretation: {other}"),
+    }
+}
+
 fn timestamp(date: &str) -> i64 {
     DateTime::parse_from_rfc3339(date).unwrap().timestamp()
 }
@@ -490,10 +518,10 @@ async fn natural_memory_recall_retells_only_the_current_chat_inventory() -> Resu
     for line in [
         "The memory drawer creaked open.",
         "name — Nickname (Chafa): I answer to that in this corner of the internet.",
-        "1 — Note: The printer's haunting is still on the books.",
-        "m1 — Member fact (@linuxct): Our resident square man remains in the geometry files.",
-        "m2 — Reminder (2027-09-25 18:18:00 +00:00 UTC): I've penciled in an oven inspection.",
-        "m3 — Replay: A sticker awaits its dramatic comeback.",
+        "m1 — Note: The printer's haunting is still on the books.",
+        "m3 — Member fact (@linuxct): Our resident square man remains in the geometry files.",
+        "m4 — Reminder (2027-09-25 18:18:00 +00:00 UTC): I've penciled in an oven inspection.",
+        "m5 — Replay: A sticker awaits its dramatic comeback.",
     ] {
         assert!(text.contains(line), "missing {line:?} from {text:?}");
     }
@@ -502,8 +530,8 @@ async fn natural_memory_recall_retells_only_the_current_chat_inventory() -> Resu
     bot.handle(update(5, follow)).await?;
     let fallback = last_send(&peer).1;
     let fallback = fallback["text"].as_str().unwrap();
-    assert!(fallback.contains("m1 — Member fact (@linuxct): is the square man"));
-    assert!(fallback.contains("m3 — Replay: Sticker"));
+    assert!(fallback.contains("m3 — Member fact (@linuxct): is the square man"));
+    assert!(fallback.contains("m5 — Replay: Sticker"));
     assert!(!fallback.contains("m999"));
 
     bot.handle(update(
@@ -552,12 +580,9 @@ async fn natural_memory_recall_retells_only_the_current_chat_inventory() -> Resu
     );
     bot.handle(update(8, message(8, chat, 8, "/memory items")))
         .await?;
-    assert!(
-        last_send(&peer).1["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Manual memories in this chat (page 1):\nm3 — Replay: Sticker")
-    );
+    assert!(last_send(&peer).1["text"].as_str().unwrap().starts_with(
+        "Saved memories in this chat (page 1):\nname — Nickname (Chafa)\nm5 — Replay: Sticker"
+    ));
 
     bot.state.set_mode(chat, Mode::Conversation, true)?;
     for number in 0..8 {
@@ -572,8 +597,145 @@ async fn natural_memory_recall_retells_only_the_current_chat_inventory() -> Resu
     .await?;
     let page = last_send(&peer).1;
     let page = page["text"].as_str().unwrap();
-    assert!(page.contains("m2 — Reminder"));
-    assert!(!page.contains("m1 — Member fact"));
+    assert!(page.contains("m4 — Reminder"));
+    assert!(!page.contains("m3 — Member fact"));
     assert!(page.ends_with("More saved items: /memory items 2"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn forgetting_unified_memories_changes_the_next_recall() -> Result<()> {
+    let (mut bot, peer) = setup_with_ai(true).await?;
+    let db = Database(std::env::temp_dir().join(format!(
+        "fosbo-forget-{:016x}.sqlite3",
+        rand::random::<u64>()
+    )));
+    let (chat, other) = (-440, -441);
+    {
+        let legacy = rusqlite::Connection::open(&db.0)?;
+        legacy.execute_batch(
+            "CREATE TABLE chat_memory (
+                chat_id INTEGER NOT NULL, slot INTEGER NOT NULL, text TEXT NOT NULL,
+                PRIMARY KEY (chat_id, slot)
+            ) STRICT, WITHOUT ROWID;
+            INSERT INTO chat_memory VALUES
+                (-440, 1, 'Game night is on Thursday.'),
+                (-441, 1, 'The other chat collects rubber ducks.');",
+        )?;
+    }
+    Arc::get_mut(&mut bot).unwrap().state = State::open(&db.0)?;
+    let legacy_note = bot.state.memory(chat)?.notes[0].0;
+    bot.handle(update(
+        1,
+        message(1, chat, 7, "Fosbo, save this: The rehearsal is at six."),
+    ))
+    .await?;
+    assert!(
+        last_send(&peer).1["text"]
+            .as_str()
+            .unwrap()
+            .contains("Memory m3.")
+    );
+    let mut remind = message(
+        2,
+        chat,
+        7,
+        "Fosbo, remind me to check the oven in a few minutes",
+    );
+    remind["date"] = json!(timestamp("2027-09-25T18:15:00Z"));
+    bot.handle(update(2, remind)).await?;
+    bot.handle(update(3, message(3, other, 8, "foscbot forget note m3")))
+        .await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        "That memory isn't saved in this chat. Use /memory to check."
+    );
+
+    bot.handle(update(
+        4,
+        message(4, chat, 8, "fosbo what are your memories?"),
+    ))
+    .await?;
+    let (listing, before) = last_send(&peer);
+    let before = before["text"].as_str().unwrap();
+    assert!(before.contains("Game night is on Thursday"));
+    assert!(before.contains("m3 — Replay"));
+
+    let mut deletion = message(5, chat, 8, "foscbot forget note m3");
+    deletion["reply_to_message"] =
+        json!({"message_id": listing, "from": {"id": 88, "is_bot": true}});
+    bot.handle(update(5, deletion)).await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        "Deleted memory m3 in this chat."
+    );
+    bot.handle(update(6, message(6, chat, 8, "foscbot forget note 1")))
+        .await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        format!("Deleted memory m{legacy_note} in this chat.")
+    );
+
+    bot.handle(update(
+        7,
+        message(7, chat, 7, "/memory remember The printer is haunted."),
+    ))
+    .await?;
+    let (receipt, _) = last_send(&peer);
+    for (id, text) in [
+        (8, "Fosbo, don't delete the printer note"),
+        (9, "Fosbo, get rid of the saved birthday"),
+        (10, "Fosbo, drop note m99 from the list"),
+    ] {
+        bot.handle(update(id, message(id, chat, 8, text))).await?;
+        assert!(
+            bot.state
+                .memory(chat)?
+                .notes
+                .iter()
+                .any(|(_, detail)| detail == "The printer is haunted.")
+        );
+    }
+    assert!(
+        last_send(&peer).1["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("I couldn't identify")
+    );
+
+    let mut reply = message(11, chat, 8, "Take that off the list, please");
+    reply["reply_to_message"] = json!({"message_id": receipt, "from": {"id": 88, "is_bot": true}});
+    bot.handle(update(11, reply)).await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        "Deleted memory m5 in this chat."
+    );
+    bot.handle(update(
+        12,
+        message(12, chat, 8, "Fosbo, I don't need the oven reminder anymore"),
+    ))
+    .await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        "Deleted memory m4 in this chat."
+    );
+    assert!(bot.state.next_reminder()?.is_none());
+    bot.handle(update(
+        13,
+        message(13, chat, 8, "Fosbo, what are your memories?"),
+    ))
+    .await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        "My memory drawer for this chat is empty."
+    );
+    bot.handle(update(14, message(14, other, 8, "/memory")))
+        .await?;
+    assert!(
+        last_send(&peer).1["text"]
+            .as_str()
+            .unwrap()
+            .contains("The other chat collects rubber ducks.")
+    );
     Ok(())
 }

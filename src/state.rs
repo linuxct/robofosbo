@@ -2,7 +2,7 @@ use std::{path::Path, sync::Mutex, time::Duration};
 
 use anyhow::{Context, Result};
 use rusqlite::{
-    Connection, OptionalExtension, params,
+    Connection, OptionalExtension, TransactionBehavior, params,
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 use tokio::sync::Notify;
@@ -160,10 +160,12 @@ pub(crate) struct State(Mutex<Connection>, Notify);
 
 impl State {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path).context("open bot state database")?;
+        let mut db = Connection::open(path).context("open bot state database")?;
         db.busy_timeout(Duration::ZERO)?;
-        db.pragma_update(None, "foreign_keys", true)?;
-        db.execute_batch(&format!(
+        // The memory schema upgrade swaps a referenced table without cascading to its rows.
+        db.pragma_update(None, "foreign_keys", false)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS chat_timers (
             chat_id INTEGER NOT NULL,
             setting TEXT NOT NULL,
@@ -190,19 +192,15 @@ impl State {
             until INTEGER NOT NULL,
             PRIMARY KEY (chat_id, user_id)
         ) STRICT, WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS chat_memory (
-            chat_id INTEGER NOT NULL,
-            slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND {MAX_CHAT_NOTES}),
-            text TEXT NOT NULL CHECK (slot = 0 OR octet_length(text) <= {MAX_NOTE_BYTES}),
-            PRIMARY KEY (chat_id, slot)
-        ) STRICT, WITHOUT ROWID;
         DROP TABLE IF EXISTS image_subscriptions;
         CREATE INDEX IF NOT EXISTS corruption_expiry ON chat_corruption (until);
         DELETE FROM chat_modes WHERE mode IN ('conversation', 'chat_banter');
         DELETE FROM chat_timers WHERE until <= unixepoch();
-        DELETE FROM chat_corruption WHERE until > 0 AND until <= unixepoch();"
-        ))?;
-        memory::create_tables(&db)?;
+        DELETE FROM chat_corruption WHERE until > 0 AND until <= unixepoch();",
+        )?;
+        memory::create_tables(&tx)?;
+        tx.commit()?;
+        db.pragma_update(None, "foreign_keys", true)?;
         Ok(Self(Mutex::new(db), Notify::new()))
     }
 
@@ -278,29 +276,38 @@ impl State {
 
     pub(crate) fn memory(&self, chat: i64) -> Result<ChatMemory> {
         let db = self.0.lock().unwrap();
-        let mut stmt = db.prepare_cached(
-            "SELECT slot, text FROM chat_memory WHERE chat_id = ?1 ORDER BY slot",
-        )?;
-        let mut rows = stmt.query([chat])?;
-        let mut memory = ChatMemory::default();
-        while let Some(row) = rows.next()? {
-            let slot: i64 = row.get(0)?;
-            let text = row.get(1)?;
-            if slot == 0 {
-                memory.nickname = Some(text);
-            } else {
-                memory.notes.push((slot, text));
-            }
-        }
-        Ok(memory)
+        let notes = db
+            .prepare_cached(
+                "SELECT id, payload FROM memory_items
+                WHERE chat_id = ?1 AND kind = 'note' ORDER BY id DESC LIMIT ?2",
+            )?
+            .query_map(params![chat, MAX_CHAT_NOTES], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ChatMemory {
+            nickname: Self::read_nickname(&db, chat)?,
+            notes,
+        })
+    }
+
+    pub(crate) fn nickname(&self, chat: i64) -> Result<Option<String>> {
+        Self::read_nickname(&self.0.lock().unwrap(), chat)
+    }
+
+    fn read_nickname(db: &Connection, chat: i64) -> Result<Option<String>> {
+        Ok(db
+            .prepare_cached("SELECT nickname FROM chat_nicknames WHERE chat_id = ?1")?
+            .query_row([chat], |row| row.get(0))
+            .optional()?)
     }
 
     pub(crate) fn nickname_matches(&self, chat: i64, candidate: &str) -> Result<bool> {
         let db = self.0.lock().unwrap();
         Ok(db
             .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM chat_memory
-                WHERE chat_id = ?1 AND slot = 0 AND text = ?2 COLLATE NOCASE)",
+                "SELECT EXISTS (SELECT 1 FROM chat_nicknames
+                WHERE chat_id = ?1 AND nickname = ?2 COLLATE NOCASE)",
             )?
             .query_row(params![chat, candidate], |row| row.get(0))?)
     }
@@ -308,52 +315,20 @@ impl State {
     pub(crate) fn set_nickname(&self, chat: i64, nickname: &str) -> Result<()> {
         let db = self.0.lock().unwrap();
         db.prepare_cached(
-            "INSERT INTO chat_memory VALUES (?1, 0, ?2)
-            ON CONFLICT(chat_id, slot) DO UPDATE SET text = excluded.text",
+            "INSERT INTO chat_nicknames (chat_id, nickname) VALUES (?1, ?2)
+            ON CONFLICT(chat_id) DO UPDATE SET nickname = excluded.nickname",
         )?
         .execute(params![chat, nickname])?;
         Ok(())
     }
 
-    pub(crate) fn remember_note(&self, chat: i64, text: &str) -> Result<Option<i64>> {
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction()?;
-        let slot = Self::insert_note(&tx, chat, text)?;
-        tx.commit()?;
-        Ok(slot)
-    }
-
-    fn insert_note(db: &Connection, chat: i64, text: &str) -> Result<Option<i64>> {
-        let mut next = 1;
-        {
-            let mut stmt = db.prepare_cached(
-                "SELECT slot, text = ?2 FROM chat_memory
-                WHERE chat_id = ?1 AND slot > 0 ORDER BY slot",
-            )?;
-            let mut rows = stmt.query(params![chat, text])?;
-            while let Some(row) = rows.next()? {
-                let slot: i64 = row.get(0)?;
-                if row.get::<_, bool>(1)? {
-                    return Ok(Some(slot));
-                }
-                if slot == next {
-                    next += 1;
-                }
-            }
-        }
-        if next > MAX_CHAT_NOTES {
-            return Ok(None);
-        }
-        db.prepare_cached("INSERT INTO chat_memory VALUES (?1, ?2, ?3)")?
-            .execute(params![chat, next, text])?;
-        Ok(Some(next))
-    }
-
-    pub(crate) fn forget_note(&self, chat: i64, slot: i64) -> Result<bool> {
+    pub(crate) fn forget_nickname(&self, chat: i64, expected: Option<&str>) -> Result<bool> {
         let db = self.0.lock().unwrap();
         Ok(db
-            .prepare_cached("DELETE FROM chat_memory WHERE chat_id = ?1 AND slot = ?2")?
-            .execute(params![chat, slot])?
+            .prepare_cached(
+                "DELETE FROM chat_nicknames WHERE chat_id = ?1 AND (?2 IS NULL OR nickname = ?2)",
+            )?
+            .execute(params![chat, expected])?
             != 0)
     }
 
@@ -391,7 +366,6 @@ impl State {
         let tx = db.transaction()?;
         tx.execute("DELETE FROM chat_persona WHERE chat_id = ?1", [chat])?;
         tx.execute("DELETE FROM chat_corruption WHERE chat_id = ?1", [chat])?;
-        tx.execute("DELETE FROM chat_memory WHERE chat_id = ?1", [chat])?;
         Self::delete_loop(&tx, chat)?;
         tx.execute(
             "DELETE FROM chat_modes WHERE chat_id = ?1 AND mode IN (?2, ?3)",
@@ -485,43 +459,9 @@ impl State {
             params![new, old],
         )?;
         tx.execute("DELETE FROM chat_corruption WHERE chat_id = ?1", [old])?;
-        Self::migrate_memory(&tx, old, new)?;
         memory::migrate(&tx, old, new)?;
         tx.commit()?;
         self.1.notify_one();
-        Ok(())
-    }
-
-    fn migrate_memory(db: &Connection, old: i64, new: i64) -> Result<()> {
-        // Keep destination entries and copy source entries that can keep their slot numbers.
-        db.execute(
-            "INSERT INTO chat_memory
-            SELECT ?1, source.slot, source.text FROM chat_memory AS source
-            WHERE source.chat_id = ?2 AND (source.slot = 0 OR NOT EXISTS (
-                SELECT 1 FROM chat_memory AS dest
-                WHERE dest.chat_id = ?1 AND dest.slot > 0 AND dest.text = source.text
-            ))
-            ON CONFLICT(chat_id, slot) DO NOTHING",
-            params![new, old],
-        )?;
-        let displaced = {
-            let mut stmt = db.prepare(
-                "SELECT source.text FROM chat_memory AS source
-                WHERE source.chat_id = ?2 AND source.slot > 0 AND NOT EXISTS (
-                    SELECT 1 FROM chat_memory AS dest
-                    WHERE dest.chat_id = ?1 AND dest.slot > 0 AND dest.text = source.text
-                )
-                ORDER BY source.slot",
-            )?;
-            stmt.query_map(params![new, old], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for text in displaced {
-            if Self::insert_note(db, new, &text)?.is_none() {
-                break;
-            }
-        }
-        db.execute("DELETE FROM chat_memory WHERE chat_id = ?1", [old])?;
         Ok(())
     }
 }
@@ -675,46 +615,201 @@ mod tests {
     }
 
     #[test]
-    fn chat_memory_survives_reopen_and_merges_on_upgrade() -> Result<()> {
-        let db = TestDb::new();
+    fn legacy_memory_upgrade_preserves_ids_deliveries_and_scoped_aliases() -> Result<()> {
+        use memory::{Capture, Delivery, Kind};
+
+        let path = TestDb::new();
         {
-            let state = State::open(&db.0)?;
-            state.set_nickname(-1, "Original")?;
-            assert_eq!(state.remember_note(-1, "Old fact")?, Some(1));
-            state.remember_note(-1, "Shared fact")?;
-            state.remember_note(-1, "Free slot fact")?;
-            state.set_nickname(-2, "Destination")?;
-            state.remember_note(-2, "New fact")?;
-            state.remember_note(-2, "Shared fact")?;
+            let db = open_legacy_memory(&path)?;
+            db.execute_batch(
+                "INSERT INTO chat_memory VALUES
+                    (-1, 0, 'Original'), (-1, 1, 'Old fact'), (-2, 1, 'Different chat');
+                INSERT INTO memory_items VALUES
+                    (5, -1, 12, 'reminder', '{}', 100, 140),
+                    (6, -2, NULL, 'reminder', '{}', NULL, NULL),
+                    (99, -1, NULL, 'fact', '{}', NULL, NULL);
+                DELETE FROM memory_items WHERE id = 99;
+                INSERT INTO memory_messages VALUES (-1, 50, 5), (-2, 50, 6);
+                INSERT INTO memory_pending VALUES (-1, 12, 7, 51, 200);",
+            )?;
         }
-        let state = State::open(&db.0)?;
+
+        let state = State::open(&path.0)?;
         assert!(state.nickname_matches(-1, "original")?);
-        assert_eq!(state.remember_note(-1, "Old fact")?, Some(1));
-        let unrelated = state.memory(-3)?;
-        assert!(unrelated.nickname.is_none() && unrelated.notes.is_empty());
+        assert_eq!(state.nickname(-1)?.as_deref(), Some("Original"));
+        let old_note = state.sample_item(-1, Kind::Note)?.unwrap();
+        let other_note = state.sample_item(-2, Kind::Note)?.unwrap();
+        assert!(old_note.id > 99 && other_note.id > 99);
+        assert_eq!(old_note.legacy_slot, Some(1));
+        assert_eq!(state.remember_note(-1, "Old fact")?, Some(old_note.id));
+        assert_eq!(state.memory(-1)?.notes, [(old_note.id, "Old fact".into())]);
+        assert_eq!(state.linked_memory_id(-1, 50)?, Some(5));
+        assert_eq!(state.linked_memory_id(-2, 50)?, Some(6));
+        assert_eq!(state.linked_memory_id(-3, 50)?, None);
+        let reminder = state.next_reminder()?.unwrap();
+        assert_eq!(
+            (
+                reminder.id,
+                reminder.thread_id,
+                reminder.due_at,
+                reminder.ready_at
+            ),
+            (5, Some(12), Some(100), Some(140))
+        );
+        state.finish_reminder(
+            &reminder,
+            Delivery::Sent {
+                message_id: 53,
+                next_due: Some(300),
+            },
+        )?;
+        assert_eq!(state.linked_memory_id(-1, 53)?, Some(5));
+        assert_eq!(state.next_reminder()?.unwrap().ready_at, Some(300));
+        assert!(matches!(
+            state.capture_pending(-1, Some(12), 7, 52, 150, || Some("{}".into()))?,
+            Capture::Saved(id) if id > old_note.id.max(other_note.id)
+        ));
+
+        assert_eq!(state.forget_legacy_note(-3, 1)?, None);
+        assert_eq!(state.forget_legacy_note(-1, 1)?, Some(old_note.id));
+        let new_note = state.remember_note(-1, "Replacement")?.unwrap();
+        assert!(new_note > old_note.id);
+        assert_eq!(state.forget_legacy_note(-1, 1)?, None);
+        assert_eq!(
+            state.sample_item(-1, Kind::Note)?.unwrap().legacy_slot,
+            None
+        );
+        assert!(state.forget_item_by_reply(-1, 50)?);
+        assert_eq!(state.linked_memory_id(-1, 53)?, None);
+        assert_eq!(state.linked_memory_id(-2, 50)?, Some(6));
+        state.set_nickname(-1, "Replacement nickname")?;
+        assert!(!state.forget_nickname(-1, Some("Original"))?);
+        assert!(state.forget_nickname(-1, Some("Replacement nickname"))?);
+        drop(state);
+
+        let state = State::open(&path.0)?;
+        assert_eq!(state.nickname(-1)?, None);
+        assert_eq!(state.memory(-1)?.notes, [(new_note, "Replacement".into())]);
+        assert_eq!(state.forget_legacy_note(-1, 1)?, None);
+        assert_eq!(state.forget_legacy_note(-2, 1)?, Some(other_note.id));
+        assert_eq!(state.linked_memory_id(-1, 50)?, None);
+        assert_eq!(state.linked_memory_id(-2, 50)?, Some(6));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_memory_upgrade_and_chat_merge_keep_distinct_notes_over_quota() -> Result<()> {
+        use memory::{Kind, LIMIT};
+
+        let path = TestDb::new();
+        {
+            let db = open_legacy_memory(&path)?;
+            db.execute(
+                "WITH RECURSIVE items(id) AS (
+                    SELECT 1 UNION ALL SELECT id + 1 FROM items WHERE id < ?1
+                )
+                INSERT INTO memory_items (id, chat_id, kind, payload)
+                SELECT id, -2, 'fact', '{}' FROM items",
+                [LIMIT],
+            )?;
+            db.execute_batch(
+                "INSERT INTO chat_memory VALUES
+                    (-1, 0, 'Original'), (-1, 1, 'Displaced alias'), (-1, 2, 'Shared note'),
+                    (-1, 3, 'Free alias'), (-2, 0, 'Destination'), (-2, 1, 'Destination note'),
+                    (-2, 2, 'Shared note');",
+            )?;
+        }
+
+        let state = State::open(&path.0)?;
+        let note_id = |chat, text| -> Result<i64> {
+            Ok(state
+                .list_items(chat, 0, -1)?
+                .into_iter()
+                .find(|item| item.kind == Kind::Note && item.payload == text)
+                .unwrap()
+                .id)
+        };
+        let displaced = note_id(-1, "Displaced alias")?;
+        let free = note_id(-1, "Free alias")?;
+        let duplicate = note_id(-1, "Shared note")?;
+        let destination = note_id(-2, "Destination note")?;
+        let shared = note_id(-2, "Shared note")?;
+        assert_eq!(state.remember_note(-2, "Shared note")?, Some(shared));
+        assert_eq!(state.remember_note(-2, "Refused at quota")?, None);
+        assert!(!state.forget_item(-2, displaced)?);
 
         state.migrate(-1, -2)?;
-        let merged = state.memory(-2)?;
-        assert_eq!(merged.nickname.as_deref(), Some("Destination"));
+        assert!(state.list_items(-1, 0, -1)?.is_empty());
+        assert_eq!(state.nickname(-1)?, None);
+        assert_eq!(state.nickname(-2)?.as_deref(), Some("Destination"));
         assert_eq!(
-            merged.notes,
+            state
+                .list_items(-2, 0, -1)?
+                .into_iter()
+                .filter(|item| item.kind == Kind::Note)
+                .map(|item| (item.id, item.legacy_slot))
+                .collect::<Vec<_>>(),
             [
-                (1, "New fact".to_owned()),
-                (2, "Shared fact".to_owned()),
-                (3, "Free slot fact".to_owned()),
-                (4, "Old fact".to_owned()),
+                (free, Some(3)),
+                (displaced, None),
+                (shared, Some(2)),
+                (destination, Some(1)),
             ]
         );
-        let old = state.memory(-1)?;
-        assert!(old.nickname.is_none() && old.notes.is_empty());
-        assert!(state.forget_note(-2, 0)?);
-        assert!(!state.nickname_matches(-2, "destination")?);
-        assert!(state.forget_note(-2, 2)?);
-        assert_eq!(state.remember_note(-2, "Another fact")?, Some(2));
-        state.set_nickname(-2, "New nickname")?;
+        assert!(!state.forget_item(-2, duplicate)?);
+        assert_eq!(state.forget_legacy_note(-2, 1)?, Some(destination));
+        assert_eq!(state.forget_legacy_note(-2, 3)?, Some(free));
+        assert!(state.forget_item(-2, displaced)?);
+        assert_eq!(state.remember_note(-2, "Still over quota")?, None);
         state.reset_ai(-2)?;
-        let reset = state.memory(-2)?;
-        assert!(reset.nickname.is_none() && reset.notes.is_empty());
+        assert_eq!(state.nickname(-2)?, None);
+        assert!(state.list_items(-2, 0, -1)?.is_empty());
         Ok(())
+    }
+
+    fn open_legacy_memory(path: &TestDb) -> Result<Connection> {
+        let db = Connection::open(&path.0)?;
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+            CREATE TABLE chat_memory (
+                chat_id INTEGER NOT NULL,
+                slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 12),
+                text TEXT NOT NULL CHECK (slot = 0 OR octet_length(text) <= 240),
+                PRIMARY KEY (chat_id, slot)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE memory_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                thread_id INTEGER,
+                kind TEXT NOT NULL CHECK (kind IN ('reminder', 'fact', 'replay')),
+                payload TEXT NOT NULL,
+                due_at INTEGER,
+                ready_at INTEGER,
+                UNIQUE (chat_id, id),
+                CHECK (ready_at IS NULL OR due_at IS NOT NULL),
+                CHECK (kind = 'reminder' OR (due_at IS NULL AND ready_at IS NULL))
+            ) STRICT;
+            CREATE INDEX memory_ready ON memory_items (ready_at, id)
+                WHERE kind = 'reminder' AND ready_at IS NOT NULL;
+            CREATE TABLE memory_messages (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                item_id INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, message_id),
+                FOREIGN KEY (chat_id, item_id) REFERENCES memory_items (chat_id, id) ON DELETE CASCADE
+            ) STRICT, WITHOUT ROWID;
+            CREATE INDEX memory_messages_item ON memory_messages (chat_id, item_id);
+            CREATE TABLE memory_pending (
+                chat_id INTEGER NOT NULL,
+                thread_id INTEGER,
+                user_id INTEGER NOT NULL,
+                after_id INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            ) STRICT;
+            CREATE UNIQUE INDEX memory_pending_scope
+                ON memory_pending (chat_id, user_id, thread_id IS NOT NULL, coalesce(thread_id, 0));
+            CREATE INDEX memory_pending_expiry ON memory_pending (expires_at);",
+        )?;
+        Ok(db)
     }
 }

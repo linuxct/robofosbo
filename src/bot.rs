@@ -22,9 +22,7 @@ use crate::{
     repeat,
     rules::{Rule, Rules},
     services::{CompletionOptions, ServiceError, Services},
-    state::{
-        Corruption, LoopWord, MAX_CHAT_NOTES, MAX_NOTE_BYTES, Mode, Setting, State, memory::Kind,
-    },
+    state::{Corruption, LoopWord, Mode, Setting, State, memory::Kind},
     telegram::{Entity, InlineQuery, Message, SentMessage, Telegram, Update, User, formatting},
 };
 
@@ -120,7 +118,6 @@ enum Invocation<'a> {
 enum MemoryChange<'a> {
     Name(&'a str),
     Remember(&'a str),
-    Forget(&'a str),
 }
 
 pub(crate) struct Bot {
@@ -158,9 +155,9 @@ static HELP: LazyLock<String> = LazyLock::new(|| {
         "Two members can chant the same ordinary swear at me to start a loop. Use /reset to break it and clear recent context, without erasing saved facts. ",
         "Tell Fosbo “your name is Chafa” or “remember that game night is Thursday” to save facts for this chat. ",
         "Say “Fosbo, remind me to check the oven in a few minutes” or “Fosbo, remember @friend's birthday on 26 September”. ",
-        "Reply “Fosbo, save this” to text or media, or say it first and send the item next. Reply “Fosbo, forget this” to a memory or reminder to remove it. /memory items lists these items. ",
+        "Reply “Fosbo, save this” to text or media, or say it first and send the item next. Delete a saved memory by ID, by describing it, or by replying “Fosbo, forget this” to its confirmation or reminder. ",
         "Ask “Fosbo, what are your memories?” for my rendition of what's saved in this chat. ",
-        "Fosbo learns from messages you send it and keeps that memory in this chat. Say “Fosbo, remember that I prefer Fedora” to save your own fact immediately. ",
+        "Say “Fosbo, I prefer short answers” or “Fosbo, remember that I prefer Fedora” to save a preference for your replies in this chat. ",
         "Use /insight local show to see it, or /insight local off to erase your in-chat user memories and opt out of room samples. ",
         "Private cross-chat insight is on by default for messages you send Fosbo. Samples go to the AI provider; /insight off stops learning and erases saved insight and in-chat user memory. Using private insight in your replies is a separate opt-in. ",
         "/conversation classic enables the old random interjections; /conversation off pauses in-chat learning and context. Silence stops automatic replies, not commands. Use me inline to share FOSC links.",
@@ -310,12 +307,16 @@ impl Bot {
                 Some(call) => Some(call),
                 None => self
                     .memory_call(m, text)?
-                    .or_else(|| (private || quoted_bot).then_some(text)),
+                    .or_else(|| (private || quoted_bot || tagged).then_some(text)),
             };
-            if let Some(request) = manual_text.and_then(memory::recognize)
-                && !(matches!(request, memory::Request::Infer(_))
-                    && !self.services.configured()
-                    && matches!(&legacy, Some(MemoryChange::Remember(note)) if !note.contains('@')))
+            if let Some(request) = manual_text.and_then(|text| {
+                memory::recognize(
+                    text,
+                    m.same_chat_reply().is_some() || m.same_chat_external_reply().is_some(),
+                )
+            }) && !(matches!(request, memory::Request::Infer(_))
+                && !self.services.configured()
+                && matches!(&legacy, Some(MemoryChange::Remember(note)) if !note.contains('@')))
                 && self.manual_memory(m, request).await?
             {
                 return Ok(());
@@ -337,6 +338,11 @@ impl Bot {
                 }
                 change => self.change_memory(m, change).await,
             };
+        }
+        if let Some(preference) = direct_text.and_then(profiles::stated_preference)
+            && self.state.enabled(m.chat.id, Mode::Conversation)?
+        {
+            return self.remember_local(m, preference).await;
         }
         let sample = if original && m.text.is_some() && m.via_bot.is_none() {
             let own = visible.trim_matches(|c: char| c.is_whitespace() || c == '…');
@@ -720,10 +726,10 @@ impl Bot {
     }
 
     async fn memory(&self, m: &Message, args: &str) -> Result<()> {
-        use std::fmt::Write;
         let (action, value) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
         let value = value.trim();
         match action.to_ascii_lowercase().as_str() {
+            "" => self.text(m, &memory::list(&self.state, m.chat.id, 1)?).await,
             "items" => {
                 let page = if value.is_empty() {
                     1
@@ -732,73 +738,36 @@ impl Bot {
                 } else {
                     return self.text(m, "Use /memory items [page].").await;
                 };
-                return self
-                    .text(m, &memory::list(&self.state, m.chat.id, page)?)
-                    .await;
+                self.text(m, &memory::list(&self.state, m.chat.id, page)?).await
             }
             "timezone" => {
                 if !value.is_empty() && !memory::set_timezone(&self.state, m.chat.id, value)? {
                     return self.text(m, "Use an IANA timezone like Europe/Madrid, UTC, or a numeric offset like +05:30.").await;
                 }
                 let zone = memory::timezone(&self.state, m.chat.id)?;
-                return self.text(m, &format!("Timezone for new reminders: {zone}. Existing reminders keep their original time zone.")).await;
+                self.text(m, &format!("Timezone for new reminders: {zone}. Existing reminders keep their original time zone.")).await
             }
             "save" => {
-                return self
-                    .manual_memory(
-                        m,
-                        memory::Request::Save((!value.is_empty()).then_some(value)),
-                    )
+                self.manual_memory(m, memory::Request::Save((!value.is_empty()).then_some(value)))
                     .await
-                    .map(drop);
+                    .map(drop)
             }
             "add" => {
                 if !value.is_empty() && self.manual_memory(m, memory::Request::Infer(value)).await?
                 {
                     return Ok(());
                 }
-                return self.text(m, "Use /memory add <request>, e.g. /memory add remind me to check the oven in 5 minutes.").await;
+                self.text(m, "Use /memory add <request>, e.g. /memory add remind me to check the oven in 5 minutes.").await
             }
             "forget" => {
-                if value.is_empty() {
-                    return self.forget_manual_memory(m, None).await;
-                }
-                if let Some(id) = value
-                    .strip_prefix(['m', 'M'])
-                    .and_then(|n| n.parse::<i64>().ok())
-                {
-                    return self.forget_manual_memory(m, Some(id)).await;
-                }
+                self.manual_memory(m, memory::Request::Forget(memory::forget::command(value)))
+                    .await
+                    .map(drop)
             }
-            _ => {}
+            "name" => self.change_memory(m, MemoryChange::Name(value)).await,
+            "remember" => self.remember_shared(m, value).await,
+            _ => self.text(m, "Use /memory [items PAGE] to list saved memories, /memory name <nickname>, /memory remember <note>, or /memory forget <ID>.").await,
         }
-        let change = if action.eq_ignore_ascii_case("name") {
-            MemoryChange::Name(value)
-        } else if action.eq_ignore_ascii_case("remember") {
-            MemoryChange::Remember(value)
-        } else if action.eq_ignore_ascii_case("forget") {
-            MemoryChange::Forget(value)
-        } else {
-            let usage = "Use /memory name <nickname>, /memory remember <fact>, /memory forget <number|name>, or /memory items for reminders, member facts, and saved media.";
-            if !args.is_empty() {
-                return self.text(m, usage).await;
-            }
-            let memory = self.state.memory(m.chat.id)?;
-            let mut list = String::new();
-            if let Some(name) = memory.nickname {
-                writeln!(list, "Nickname: {name}").unwrap();
-            }
-            for (slot, note) in memory.notes {
-                writeln!(list, "{slot}. {note}").unwrap();
-            }
-            if list.is_empty() {
-                list.push_str("No memory saved in this chat.\n");
-            }
-            list.push('\n');
-            list.push_str(usage);
-            return self.text(m, &list).await;
-        };
-        self.change_memory(m, change).await
     }
 
     async fn change_memory(&self, m: &Message, change: MemoryChange<'_>) -> Result<()> {
@@ -812,34 +781,7 @@ impl Bot {
             MemoryChange::Name(_) => {
                 self.text(m, "Pick a nickname of 1–32 ASCII letters, digits, hyphens or underscores, starting with a letter.").await
             }
-            MemoryChange::Remember(note) => {
-                if note.is_empty() || note.len() > MAX_NOTE_BYTES || note.contains(['\n', '\r']) {
-                    return self.text(m, &format!("Write one line up to {MAX_NOTE_BYTES} bytes to remember.")).await;
-                }
-                if let Some(slot) = self.state.remember_note(chat, note)? {
-                    self.text(m, &format!("Remembered as #{slot} in this chat.")).await
-                } else {
-                    self.text(m, &format!("This chat has {MAX_CHAT_NOTES} saved facts. Use /memory forget <number> to make room.")).await
-                }
-            }
-            MemoryChange::Forget(id) => {
-                let slot = if id.eq_ignore_ascii_case("name") {
-                    0
-                } else if let Ok(id) = id.trim_start_matches('#').parse::<i64>()
-                    && (1..=MAX_CHAT_NOTES).contains(&id)
-                {
-                    id
-                } else {
-                    return self.text(m, "Use /memory forget <number|name>.").await;
-                };
-                let reply = if self.state.forget_note(chat, slot)? {
-                    self.conversation.clear_chat(chat);
-                    "Forgotten in this chat."
-                } else {
-                    "Nothing is saved there. Use /memory to check."
-                };
-                self.text(m, reply).await
-            }
+            MemoryChange::Remember(note) => self.remember_shared(m, note).await,
         }
     }
 
