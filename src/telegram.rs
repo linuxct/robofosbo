@@ -161,24 +161,30 @@ impl Telegram {
     }
 
     pub(crate) async fn send(&self, method: &str, body: &Value) -> Result<(), Error> {
-        retry_rate_limit(|| self.call::<serde::de::IgnoredAny>(method, body))
+        self.send_result::<serde::de::IgnoredAny>(method, body)
             .await
             .map(drop)
     }
 
-    pub(crate) async fn send_if(
+    pub(crate) async fn send_result<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        body: &Value,
+    ) -> Result<T, Error> {
+        retry_rate_limit(|| self.call(method, body)).await
+    }
+
+    pub(crate) async fn send_if<T: DeserializeOwned>(
         &self,
         method: &str,
         body: &Value,
         current: impl Fn() -> anyhow::Result<bool>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<T>> {
         retry_rate_limit(|| async {
             match current() {
-                Ok(true) => self
-                    .call::<serde::de::IgnoredAny>(method, body)
-                    .await
-                    .map(|_| Ok(true)),
-                stopped => Ok(stopped),
+                Ok(true) => self.call(method, body).await.map(|sent| Ok(Some(sent))),
+                Ok(false) => Ok(Ok(None)),
+                Err(error) => Ok(Err(error)),
             }
         })
         .await?
@@ -263,6 +269,11 @@ pub(crate) struct Chat {
     pub(crate) kind: String,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct SentMessage {
+    pub(crate) message_id: i64,
+}
+
 #[derive(Deserialize, serde::Serialize)]
 pub(crate) struct Message {
     pub(crate) message_id: i64,
@@ -284,6 +295,12 @@ pub(crate) struct Message {
     #[serde(default)]
     pub(crate) caption_entities: Vec<Entity>,
     pub(crate) reply_to_message: Option<Reply>,
+    pub(crate) quote: Option<TextQuote>,
+    pub(crate) external_reply: Option<ExternalReply>,
+    #[serde(default)]
+    pub(crate) has_protected_content: bool,
+    #[serde(flatten)]
+    pub(crate) media: Media,
     pub(crate) sticker: Option<Sticker>,
     pub(crate) migrate_to_chat_id: Option<i64>,
     pub(crate) migrate_from_chat_id: Option<i64>,
@@ -295,15 +312,73 @@ pub(crate) struct ForwardOrigin {}
 #[derive(Deserialize, serde::Serialize)]
 pub(crate) struct Reply {
     pub(crate) message_id: i64,
+    pub(crate) chat: Option<Chat>,
     pub(crate) from: Option<User>,
     pub(crate) text: Option<String>,
     pub(crate) caption: Option<String>,
+    pub(crate) sticker: Option<Sticker>,
+    #[serde(default)]
+    pub(crate) has_protected_content: bool,
+    #[serde(flatten)]
+    pub(crate) media: Media,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+pub(crate) struct ExternalReply {
+    pub(crate) chat: Option<Chat>,
+    pub(crate) message_id: Option<i64>,
+    pub(crate) origin: Option<ExternalOrigin>,
+    pub(crate) sticker: Option<Sticker>,
+    #[serde(default)]
+    pub(crate) has_protected_content: bool,
+    #[serde(flatten)]
+    pub(crate) media: Media,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+pub(crate) struct ExternalOrigin {
+    pub(crate) sender_user: Option<User>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+pub(crate) struct TextQuote {
+    pub(crate) text: String,
+}
+
+#[derive(Default, Deserialize, serde::Serialize)]
+pub(crate) struct Media {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) photo: Vec<File>,
+    pub(crate) animation: Option<File>,
+    pub(crate) video: Option<File>,
+    pub(crate) video_note: Option<File>,
+    pub(crate) audio: Option<File>,
+    pub(crate) voice: Option<File>,
+    pub(crate) document: Option<File>,
+}
+
+impl Media {
+    pub(crate) fn has_file(&self) -> bool {
+        !self.photo.is_empty()
+            || self.animation.is_some()
+            || self.video.is_some()
+            || self.video_note.is_some()
+            || self.audio.is_some()
+            || self.voice.is_some()
+            || self.document.is_some()
+    }
+}
+
+#[derive(Deserialize, serde::Serialize)]
+pub(crate) struct File {
+    pub(crate) file_id: String,
 }
 
 #[derive(Deserialize, serde::Serialize)]
 pub(crate) struct Sticker {
     pub(crate) set_name: Option<String>,
     pub(crate) emoji: Option<String>,
+    pub(crate) file_id: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -351,20 +426,42 @@ impl Message {
             .filter(|&thread| (self.is_topic_message && thread != 1) || self.chat.kind == "private")
     }
 
+    pub(crate) fn same_chat_reply(&self) -> Option<&Reply> {
+        self.reply_to_message.as_ref().filter(|reply| {
+            reply
+                .chat
+                .as_ref()
+                .is_none_or(|chat| chat.id == self.chat.id)
+        })
+    }
+
+    pub(crate) fn same_chat_external_reply(&self) -> Option<&ExternalReply> {
+        self.external_reply.as_ref().filter(|reply| {
+            reply
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.id == self.chat.id)
+        })
+    }
+
     pub(crate) fn reply_text(&self) -> Option<&str> {
         let reply = self.reply_to_message.as_ref()?;
         reply.text.as_deref().or(reply.caption.as_deref())
     }
 
     pub(crate) fn payload(&self, reply_to: Option<i64>) -> Value {
-        let mut body = json!({"chat_id": self.chat.id});
-        if let Some(message_id) = reply_to {
-            body["reply_parameters"] =
-                json!({"message_id": message_id, "allow_sending_without_reply": true});
-        }
-        if let Some(thread) = self.thread() {
-            body["message_thread_id"] = json!(thread);
-        }
-        body
+        message_payload(self.chat.id, self.thread(), reply_to)
     }
+}
+
+pub(crate) fn message_payload(chat: i64, thread: Option<i64>, reply_to: Option<i64>) -> Value {
+    let mut body = json!({"chat_id": chat});
+    if let Some(message_id) = reply_to {
+        body["reply_parameters"] =
+            json!({"message_id": message_id, "allow_sending_without_reply": true});
+    }
+    if let Some(thread) = thread {
+        body["message_thread_id"] = json!(thread);
+    }
+    body
 }

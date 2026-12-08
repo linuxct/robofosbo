@@ -1,3 +1,5 @@
+mod manual_memory;
+
 use std::{
     borrow::Cow,
     ops::Range,
@@ -14,13 +16,16 @@ use crate::{
     bottom, extras,
     intelligence::{Conversation, ReplyContext, Scope, Style},
     memes::{self, Content},
+    memory::{self, MemberFact},
     phantoms::{self, Phantoms},
     profiles::{self, MAX_LOCAL_FACT_BYTES, Profiles, RememberLocal},
     repeat,
     rules::{Rule, Rules},
     services::{CompletionOptions, ServiceError, Services},
-    state::{Corruption, LoopWord, MAX_CHAT_NOTES, MAX_NOTE_BYTES, Mode, Setting, State},
-    telegram::{Entity, InlineQuery, Message, Telegram, Update, User, formatting},
+    state::{
+        Corruption, LoopWord, MAX_CHAT_NOTES, MAX_NOTE_BYTES, Mode, Setting, State, memory::Kind,
+    },
+    telegram::{Entity, InlineQuery, Message, SentMessage, Telegram, Update, User, formatting},
 };
 
 const COMMANDS: &[(&str, &str)] = &[
@@ -45,7 +50,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "memory",
-        "View or edit this chat’s saved nickname and facts",
+        "Manage chat notes, reminders, member facts, and saved media",
     ),
     ("clear", "Reset the AI persona and erase chat memory"),
     ("reset", "Break the loop and clear recent chat context"),
@@ -152,6 +157,8 @@ static HELP: LazyLock<String> = LazyLock::new(|| {
         "Mention Fosbo or reply to me for chat context. Recent dialogue is shared within the topic and expires after 15 minutes without a message. Your personal profile stays private. /ask is standalone. ",
         "Two members can chant the same ordinary swear at me to start a loop. Use /reset to break it and clear recent context, without erasing saved facts. ",
         "Tell Fosbo “your name is Chafa” or “remember that game night is Thursday” to save facts for this chat. ",
+        "Say “Fosbo, remind me to check the oven in a few minutes” or “Fosbo, remember @friend's birthday on 26 September”. ",
+        "Reply “Fosbo, save this” to text or media, or say it first and send the item next. Reply “Fosbo, forget this” to a memory or reminder to remove it. /memory items lists these items. ",
         "Fosbo learns from messages you send it and keeps that memory in this chat. Say “Fosbo, remember that I prefer Fedora” to save your own fact immediately. ",
         "Use /insight local show to see it, or /insight local off to erase your in-chat user memories and opt out of room samples. ",
         "Private cross-chat insight is on by default for messages you send Fosbo. Samples go to the AI provider; /insight off stops learning and erases saved insight and in-chat user memory. Using private insight in your replies is a separate opt-in. ",
@@ -247,14 +254,17 @@ impl Bot {
             // A foreign, unknown or invalid command must never trigger a meme.
             return Ok(());
         }
-        if self.state.active(m.chat.id, Setting::Quiet, now())? {
-            return Ok(());
-        }
         let visible = without_links(text, entities);
         let quoted_bot = m
-            .reply_to_message
-            .as_ref()
+            .same_chat_reply()
             .and_then(|r| r.from.as_ref())
+            .or_else(|| {
+                m.same_chat_external_reply()?
+                    .origin
+                    .as_ref()?
+                    .sender_user
+                    .as_ref()
+            })
             .is_some_and(|user| user.id == self.me.id);
         let original = m.forward_origin.is_none();
         let tagged = tags_bot(text, entities, &self.me);
@@ -267,9 +277,6 @@ impl Bot {
             && self.state.nickname_matches(m.chat.id, lead)?;
         let mentioned = tagged || nickname || fosbo || ALIAS.is_match(&visible);
         let addressed = private || mentioned || quoted_bot;
-        if addressed && (STOP.is_match(&visible) || (nickname && STOP.is_match(rest))) {
-            return self.text(m, extras::apology()).await;
-        }
         let call_text = if original && mentioned {
             let (raw_lead, raw_rest) = call_prefix(text);
             (((fosbo || nickname) && raw_lead == lead)
@@ -291,7 +298,38 @@ impl Bot {
         } else {
             None
         };
-        if let Some(change) = direct_text.and_then(memory_statement) {
+        let legacy = direct_text.and_then(memory_statement);
+        if original
+            && m.via_bot.is_none()
+            && !entities.iter().any(is_blockquote)
+            && !matches!(&legacy, Some(MemoryChange::Name(_)))
+            && !matches!(&legacy, Some(MemoryChange::Remember(note)) if PERSONAL_NOTE.is_match(note))
+        {
+            let manual_text = match call_text {
+                Some(call) => Some(call),
+                None => self
+                    .memory_call(m, text)?
+                    .or_else(|| (private || quoted_bot).then_some(text)),
+            };
+            if let Some(request) = manual_text.and_then(memory::recognize)
+                && !(matches!(request, memory::Request::Infer(_))
+                    && !self.services.configured()
+                    && matches!(&legacy, Some(MemoryChange::Remember(note)) if !note.contains('@')))
+                && self.manual_memory(m, request).await?
+            {
+                return Ok(());
+            }
+        }
+        if legacy.is_none() && self.capture_manual_memory(m).await? {
+            return Ok(());
+        }
+        if self.state.active(m.chat.id, Setting::Quiet, now())? {
+            return Ok(());
+        }
+        if addressed && (STOP.is_match(&visible) || (nickname && STOP.is_match(rest))) {
+            return self.text(m, extras::apology()).await;
+        }
+        if let Some(change) = legacy {
             return match change {
                 MemoryChange::Remember(note) if PERSONAL_NOTE.is_match(note) => {
                     self.remember_local(m, note).await
@@ -684,6 +722,55 @@ impl Bot {
         use std::fmt::Write;
         let (action, value) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
         let value = value.trim();
+        match action.to_ascii_lowercase().as_str() {
+            "items" => {
+                let page = if value.is_empty() {
+                    1
+                } else if let Ok(page @ 1..) = value.parse::<i64>() {
+                    page
+                } else {
+                    return self.text(m, "Use /memory items [page].").await;
+                };
+                return self
+                    .text(m, &memory::list(&self.state, m.chat.id, page)?)
+                    .await;
+            }
+            "timezone" => {
+                if !value.is_empty() && !memory::set_timezone(&self.state, m.chat.id, value)? {
+                    return self.text(m, "Use an IANA timezone like Europe/Madrid, UTC, or a numeric offset like +05:30.").await;
+                }
+                let zone = memory::timezone(&self.state, m.chat.id)?;
+                return self.text(m, &format!("Timezone for new reminders: {zone}. Existing reminders keep their original time zone.")).await;
+            }
+            "save" => {
+                return self
+                    .manual_memory(
+                        m,
+                        memory::Request::Save((!value.is_empty()).then_some(value)),
+                    )
+                    .await
+                    .map(drop);
+            }
+            "add" => {
+                if !value.is_empty() && self.manual_memory(m, memory::Request::Infer(value)).await?
+                {
+                    return Ok(());
+                }
+                return self.text(m, "Use /memory add <request>, e.g. /memory add remind me to check the oven in 5 minutes.").await;
+            }
+            "forget" => {
+                if value.is_empty() {
+                    return self.forget_manual_memory(m, None).await;
+                }
+                if let Some(id) = value
+                    .strip_prefix(['m', 'M'])
+                    .and_then(|n| n.parse::<i64>().ok())
+                {
+                    return self.forget_manual_memory(m, Some(id)).await;
+                }
+            }
+            _ => {}
+        }
         let change = if action.eq_ignore_ascii_case("name") {
             MemoryChange::Name(value)
         } else if action.eq_ignore_ascii_case("remember") {
@@ -691,7 +778,7 @@ impl Bot {
         } else if action.eq_ignore_ascii_case("forget") {
             MemoryChange::Forget(value)
         } else {
-            let usage = "Use /memory name <nickname>, /memory remember <fact>, or /memory forget <number|name>.";
+            let usage = "Use /memory name <nickname>, /memory remember <fact>, /memory forget <number|name>, or /memory items for reminders, member facts, and saved media.";
             if !args.is_empty() {
                 return self.text(m, usage).await;
             }
@@ -907,7 +994,7 @@ impl Bot {
         };
         // A Telegram reply in this chat/topic can inform this turn only.
         // Stateless calls never send another participant's quoted text.
-        let reply = m.reply_to_message.as_ref().filter(|_| contextual);
+        let reply = m.same_chat_reply().filter(|_| contextual);
         let quote = reply.and_then(|reply| reply.text.as_deref().or(reply.caption.as_deref()));
         let style = if ask {
             Style::Ask { yapping }
@@ -926,6 +1013,13 @@ impl Bot {
         } else {
             Corruption::Villain
         };
+        let addenda = contextual && !proactive && !literal;
+        let fact = if addenda && rand::random_ratio(1, 5) {
+            self.state.sample_item(chat, Kind::Fact)?
+        } else {
+            None
+        };
+        let member_fact = fact.as_ref().map(MemberFact::load).transpose()?;
         let result = self
             .conversation
             .reply(
@@ -945,6 +1039,7 @@ impl Bot {
                     profile: profile.as_ref(),
                     local: local.as_ref(),
                     memory: memory.as_ref(),
+                    member_fact: member_fact.as_ref(),
                     banter,
                     unhinged,
                     literal,
@@ -963,37 +1058,51 @@ impl Bot {
             }
             Err(error) => return self.service_error(m, "AI service", error).await,
         };
-        let body = text_payload(m, Some(m.message_id), &answer, TextFormat::model(literal));
-        if let Some(user) = requester
-            && (profile.is_some() || local.is_some())
-        {
-            let delivered = self
-                .telegram
-                .send_if("sendMessage", &body, || {
-                    if let Some(profile) = &profile
-                        && !self.profiles.personalization_is_current(profile)?
-                    {
-                        return Ok(false);
-                    }
-                    if let Some(memory) = &local
-                        && !self.profiles.local_is_current(memory)?
-                    {
-                        return Ok(false);
-                    }
-                    Ok(true)
-                })
-                .await?;
-            if !delivered {
+        let body = text_payload(
+            m,
+            Some(m.message_id),
+            &answer.text,
+            TextFormat::model(literal),
+        );
+        let sent = self
+            .telegram
+            .send_if::<SentMessage>("sendMessage", &body, || {
+                if let Some(profile) = &profile
+                    && !self.profiles.personalization_is_current(profile)?
+                {
+                    return Ok(false);
+                }
+                if let Some(memory) = &local
+                    && !self.profiles.local_is_current(memory)?
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .await?;
+        let Some(sent) = sent else {
+            if let Some(user) = requester {
                 self.conversation.forget_personalized(user.id);
-                return self
-                    .text(
-                        m,
-                        "Your saved memory changed while I was replying. Try again.",
-                    )
-                    .await;
             }
-        } else {
-            self.telegram.send("sendMessage", &body).await?;
+            return self
+                .text(
+                    m,
+                    "Your saved memory changed while I was replying. Try again.",
+                )
+                .await;
+        };
+        if answer.used_member_fact
+            && let Some(item) = fact.as_ref()
+        {
+            self.state
+                .bind_memory_message(chat, item.id, sent.message_id)?;
+        }
+        if addenda
+            && rand::random_ratio(1, 200)
+            && self.state.enabled(chat, Mode::Ambient)?
+            && let Err(error) = memory::replay(&self.state, &self.telegram, m).await
+        {
+            tracing::warn!(%error, "could not replay saved content");
         }
         if matches!(invocation, Invocation::Addressed { .. }) {
             self.conversation.reset_interjections(chat);
@@ -1476,10 +1585,11 @@ impl Bot {
                 let body = text_payload(m, Some(m.message_id), out.trim_end(), TextFormat::Literal);
                 if self
                     .telegram
-                    .send_if("sendMessage", &body, || {
+                    .send_if::<serde::de::IgnoredAny>("sendMessage", &body, || {
                         self.profiles.local_is_current(&memory)
                     })
                     .await?
+                    .is_some()
                 {
                     return Ok(());
                 }

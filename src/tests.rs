@@ -18,6 +18,8 @@ use super::*;
 use crate::state::Mode;
 use crate::telegram::User;
 
+mod manual_memory;
+
 const FORMATTED_REPLY: &str = r#"🤖 $\textbf{linuxct}$: `/dev/null`, **bold**. $x+y$.
 ```rust
 let literal = "$\textbf{raw}$";
@@ -50,14 +52,15 @@ async fn peer(
     body: Bytes,
 ) -> impl IntoResponse {
     let input = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-    let attempts = {
+    let (attempts, serial) = {
         let mut calls = peer.calls.lock().unwrap();
         let attempts = calls.iter().filter(|c| c.method == method).count();
+        let serial = 10_000 + calls.len() as i64;
         calls.push(Call {
             method: method.clone(),
             body,
         });
-        attempts
+        (attempts, serial)
     };
     if method == "sendMessage" {
         match (
@@ -94,6 +97,22 @@ async fn peer(
             .into_response();
     }
     if method == "completion" {
+        let messages = input["messages"].as_array().unwrap();
+        let latest = messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap_or_default();
+        if let Ok(request) = serde_json::from_str::<Value>(latest) {
+            if request["reference_time"].is_string() {
+                let intent = manual_memory::inferred_intent(request["request"].as_str().unwrap());
+                return axum::Json(
+                    json!({"choices": [{"message": {"content": intent.to_string()}}]}),
+                )
+                .into_response();
+            }
+            if request["member_fact"]["subject"] == "@linuxct" {
+                return axum::Json(json!({"choices": [{"message": {"content": "[[fosbo-memory-used]]\nAsk the square man."}}]})).into_response();
+            }
+        }
         let prompt = input["messages"][1]["content"].as_str().unwrap_or_default();
         let content = match prompt.strip_prefix("Command: /") {
             Some(command) if command.starts_with("renamephone\n") => {
@@ -163,6 +182,7 @@ async fn peer(
             2 => json!([{"update_id": 2, "message": message(4, -1, 7, "/help")}]),
             _ => unreachable!(),
         },
+        method if method.starts_with("send") => json!({"message_id": serial}),
         _ => json!(true),
     };
     axum::Json(json!({"ok": true, "result": result})).into_response()
@@ -186,7 +206,7 @@ async fn setup_with_ai(configured: bool) -> anyhow::Result<(Arc<Bot>, Arc<Peer>)
         Services::test_ai(
             client.clone(),
             format!("{base}completion").parse()?,
-            "gemma4",
+            "crstian-gemma4",
         )
     } else {
         Services::unconfigured(client.clone())
@@ -717,6 +737,15 @@ async fn explicitly_saved_memory_applies_to_members_of_only_this_chat() -> Resul
         .iter()
         .filter(|c| c.method == "completion")
         .map(Call::json)
+        .collect();
+    let requests: Vec<_> = requests
+        .into_iter()
+        .filter(|completion| {
+            let input: Value =
+                serde_json::from_str(completion["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            !input["reference_time"].is_string()
+        })
         .collect();
     assert_eq!(requests.len(), expected.len());
     for (completion, (text, nickname, notes)) in requests.iter().zip(expected) {
@@ -1479,10 +1508,10 @@ async fn queued_ai_replies_keep_chat_order_while_another_chat_makes_progress() -
     let inbox = Arc::new(Inbox::open(Path::new(":memory:"), 88)?);
     let (tx, rx) = mpsc::channel(8);
     let permits = Arc::new(Semaphore::new(4));
-    let mut follow = message(2, 321, 8, "Remind me of the package name");
+    let mut follow = message(2, 321, 8, "What was the package name?");
     follow["reply_to_message"] = json!({"message_id": 88, "from": {"id": 88, "is_bot": true}, "text": "Rate the input with a dry joke."});
     let raw = vec![
-        json!({"update_id": 1, "message": message(1, 321, 7, "Fosbo, remember the package name: clam")}),
+        json!({"update_id": 1, "message": message(1, 321, 7, "Fosbo, the package name is clam")}),
         json!({"update_id": 2, "message": follow}),
         json!({"update_id": 3, "message": message(3, 322, 7, "/ping")}),
         json!({"update_id": 4, "message": message(4, 321, 7, "/ask which day is it?")}),
@@ -1511,7 +1540,7 @@ async fn queued_ai_replies_keep_chat_order_while_another_chat_makes_progress() -
     assert_eq!(standalone["messages"].as_array().unwrap().len(), 2);
     let history = follow_up["messages"].as_array().unwrap();
     let prior: Value = serde_json::from_str(history[1]["content"].as_str().unwrap())?;
-    assert_eq!(prior["request"], "Fosbo, remember the package name: clam");
+    assert_eq!(prior["request"], "Fosbo, the package name is clam");
     assert_eq!(history[2]["content"], "Rate the input with a dry joke.");
     let quoted: Value = serde_json::from_str(history[3]["content"].as_str().unwrap())?;
     assert_eq!(quoted["quoted_message"], "Rate the input with a dry joke.");
@@ -1548,7 +1577,7 @@ async fn rate_limit_does_not_retry_a_memory_reply_after_revocation() -> Result<(
     let attempt = std::cell::Cell::new(0);
     let delivered = bot
         .telegram
-        .send_if("sendMessage", &json!({"text": "retry on 429"}), || {
+        .send_if::<serde::de::IgnoredAny>("sendMessage", &json!({"text": "retry on 429"}), || {
             attempt.set(attempt.get() + 1);
             if attempt.get() == 2 {
                 bot.profiles.set_local_enabled(7, false)?;
@@ -1556,7 +1585,7 @@ async fn rate_limit_does_not_retry_a_memory_reply_after_revocation() -> Result<(
             bot.profiles.local_is_current(&memory)
         })
         .await?;
-    assert!(!delivered);
+    assert!(delivered.is_none());
     assert_eq!(peer.calls.lock().unwrap().len(), 1);
     Ok(())
 }

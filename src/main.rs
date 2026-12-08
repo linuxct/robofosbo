@@ -5,6 +5,7 @@ mod improv;
 mod inbox;
 mod intelligence;
 mod memes;
+mod memory;
 mod phantoms;
 mod profiles;
 mod repeat;
@@ -156,6 +157,7 @@ async fn main() -> Result<()> {
         result = &mut dispatch => return result?,
         result = poll(&telegram, &inbox, &tx) => result,
         result = bot.profiles.learn(&bot.services) => result,
+        result = bot.run_reminders() => result,
         signal = shutdown.wait() => {
             signal?;
             info!("shutting down; draining accepted updates");

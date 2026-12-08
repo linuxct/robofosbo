@@ -253,12 +253,12 @@ impl<'config> Inference<'config> {
         let ai = self.config;
         let tokens = if options.yapping { 2048 } else { 1024 };
         let temperature = (options.high_variance
-            && ai
-                .model
-                .rsplit('/')
-                .next()
-                .and_then(|name| name.get(.."gemma".len()))
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gemma")))
+            && ai.model.rsplit('/').next().is_some_and(|name| {
+                name.split('-').any(|part| {
+                    part.get(.."gemma".len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gemma"))
+                })
+            }))
         .then_some(GEMMA_BANTER_TEMPERATURE);
         let request = self
             .client

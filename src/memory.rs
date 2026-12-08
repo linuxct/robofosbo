@@ -1,0 +1,420 @@
+mod intent;
+mod media;
+
+use std::{fmt::Write, sync::LazyLock, time::Duration};
+
+use anyhow::{Context, Result};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::{
+    services::{
+        AI_INPUT_LIMIT, CompletionMessage, CompletionOptions, ServiceError, Services, byte_prefix,
+    },
+    state::{
+        State,
+        memory::{Capture, Delivery, Item, Kind},
+    },
+    telegram::{Message, SentMessage, Telegram, User, message_payload},
+};
+use intent::{Intent, Reminder};
+use media::SavedContent;
+
+const CLARIFY: &str = "I couldn't tell what to save. Give me the message and time for a reminder, a member and a fact, or reply to something with ‘Fosbo, save this’.";
+const PROTECTED: &str = "Telegram marks that content as protected. I can't save it for replay.";
+const FACT_LIMIT: usize = 240;
+const SUBJECT_LIMIT: usize = 64;
+const LIST_PAGE: i64 = 10;
+
+static SAVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)^(?:please\s+|por favor\s+)?(?:save (?:this|it)|remember this|guarda (?:esto|eso)|gu[aá]rdalo|recuerda esto)(?:(?:[ \t]*:[ \t]*|[ \t]*\r?\n)(.+)|[\s!.?]*)$").unwrap()
+});
+static FORGET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)^(?:(?:please|por\ favor)[,\s]+)?(?:(?:can|could|would)\s+you\s+)?(?:
+        (?:forget(?:\s+about)?|delete|remove|cancel)\s+
+            (?:(?:this|that|the)(?:\s+(?:one|memory|reminder|message|item|fact|birthday))?|it)
+        | (?:olvida|olv[ií]date\s+de|borra|cancela)\s+
+            (?:esto|eso|(?:este|el)\s+recordatorio|(?:esta|la)\s+memoria)
+    )(?:[,\s]+(?:please|por\ favor))?[\s!.?]*$",
+    )
+    .unwrap()
+});
+static MANUAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ix)^(?:(?:please|por\ favor)[,\s]+)?(?:(?:can|could|would)\s+you\s+)?(?:remember|remind|save|keep\s+(?:in\s+mind|a\s+note)|recuerda|recu[eé]rdame|acu[eé]rdate|av[ií]same|guarda|gu[aá]rdame|anota)\b").unwrap()
+});
+
+pub(crate) enum Request<'a> {
+    Forget,
+    Save(Option<&'a str>),
+    Infer(&'a str),
+}
+
+pub(crate) fn recognize(text: &str) -> Option<Request<'_>> {
+    let text = text.trim();
+    let unquoted = text
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+        .or_else(|| {
+            text.strip_prefix('“')
+                .and_then(|quoted| quoted.strip_suffix('”'))
+        })
+        .unwrap_or(text);
+    if FORGET.is_match(unquoted) {
+        return Some(Request::Forget);
+    }
+    if let Some(save) = SAVE.captures(text).or_else(|| SAVE.captures(unquoted)) {
+        let inline = save.get(1).map(|capture| capture.as_str());
+        return Some(Request::Save(inline));
+    }
+    let trigger = MANUAL.find(text)?;
+    // A bare "remember X?" asks for recall, not to change what is stored.
+    if trigger.as_str().eq_ignore_ascii_case("remember") && text.ends_with('?') {
+        return None;
+    }
+    Some(Request::Infer(text))
+}
+
+pub(crate) enum Action {
+    Store(Entry),
+    QueueSave,
+    LegacyNote(String),
+    Say(&'static str),
+    Unavailable(ServiceError),
+    Ignore,
+}
+
+pub(crate) struct Entry {
+    kind: Kind,
+    payload: String,
+    due_at: Option<i64>,
+    pub(crate) receipt: String,
+}
+
+impl Entry {
+    pub(crate) fn store(&self, state: &State, m: &Message) -> Result<Option<i64>> {
+        state.save_item(m.chat.id, m.thread(), self.kind, &self.payload, self.due_at)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct MemberFact {
+    #[serde(skip)]
+    pub(crate) chat: i64,
+    subject: String,
+    fact: String,
+}
+
+impl MemberFact {
+    pub(crate) fn load(item: &Item) -> Result<Self> {
+        let mut fact: Self =
+            serde_json::from_str(&item.payload).context("decode chat member fact")?;
+        fact.chat = item.chat_id;
+        Ok(fact)
+    }
+}
+
+pub(crate) fn timezone(state: &State, chat: i64) -> Result<String> {
+    Ok(state.memory_timezone(chat)?.unwrap_or_else(|| "UTC".into()))
+}
+
+pub(crate) fn set_timezone(state: &State, chat: i64, zone: &str) -> Result<bool> {
+    if !intent::valid_zone(zone) {
+        return Ok(false);
+    }
+    state.set_memory_timezone(chat, zone)?;
+    Ok(true)
+}
+
+pub(crate) fn save(m: &Message, text: Option<&str>) -> Result<Action> {
+    if m.has_protected_content {
+        return Ok(Action::Say(PROTECTED));
+    }
+    let content = if let Some(text) = text {
+        SavedContent::text(text)
+    } else if let Some(reply) = m.same_chat_reply() {
+        if reply.has_protected_content {
+            return Ok(Action::Say(PROTECTED));
+        }
+        SavedContent::attachment(
+            &reply.media,
+            reply.sticker.as_ref(),
+            reply.caption.as_deref(),
+        )
+        .or_else(|| {
+            m.quote
+                .as_ref()
+                .map(|quote| quote.text.as_str())
+                .or(reply.text.as_deref())
+                .and_then(SavedContent::text)
+        })
+    } else if let Some(reply) = m.same_chat_external_reply() {
+        if reply.has_protected_content {
+            return Ok(Action::Say(PROTECTED));
+        }
+        let quote = m.quote.as_ref().map(|quote| quote.text.as_str());
+        SavedContent::attachment(&reply.media, reply.sticker.as_ref(), quote)
+            .or_else(|| quote.and_then(SavedContent::text))
+    } else {
+        if m.reply_to_message.is_some() || m.external_reply.is_some() {
+            return Ok(Action::Say("Reply to a message from this chat to save it."));
+        }
+        let Some(attachment) = SavedContent::attachment(&m.media, m.sticker.as_ref(), None) else {
+            return Ok(Action::QueueSave);
+        };
+        Some(attachment)
+    };
+    let Some(content) = content else {
+        return Ok(Action::Say(
+            "I can save text, stickers, GIFs, videos, photos, audio, voice notes, video notes, and files.",
+        ));
+    };
+    Ok(Action::Store(Entry {
+        kind: Kind::Replay,
+        payload: serde_json::to_string(&content)?,
+        due_at: None,
+        receipt: "Saved for an occasional replay.".into(),
+    }))
+}
+
+pub(crate) fn capture(state: &State, m: &Message, user: i64, at: i64) -> Result<Capture> {
+    state.capture_pending(m.chat.id, m.thread(), user, m.message_id, at, || {
+        if m.has_protected_content {
+            return None;
+        }
+        let content = SavedContent::attachment(&m.media, m.sticker.as_ref(), m.caption.as_deref())
+            .or_else(|| m.text.as_deref().and_then(SavedContent::text))?;
+        Some(serde_json::to_string(&content).expect("saved content always serializes"))
+    })
+}
+
+pub(crate) async fn interpret(
+    state: &State,
+    services: &Services,
+    m: &Message,
+    request: &str,
+) -> Result<Action> {
+    if request.len() > AI_INPUT_LIMIT {
+        return Ok(Action::Say(
+            "That's too long for one memory request. Please shorten it.",
+        ));
+    }
+    let zone = timezone(state, m.chat.id)?;
+    let Some(reference_time) = intent::display_time(m.date, &zone) else {
+        return Ok(Action::Say("I couldn't read the time of this request."));
+    };
+    let reply = m.same_chat_reply();
+    let reply_author = reply.and_then(|r| r.from.as_ref()).and_then(member_label);
+    let payload = json!({
+        "request": request,
+        "reference_time": reference_time,
+        "chat_timezone": zone,
+        "author": m.from.as_ref().and_then(member_label),
+        "reply_author": reply_author,
+        "has_reply": reply.is_some() || m.same_chat_external_reply().is_some(),
+        "has_attachment": m.sticker.is_some() || m.media.has_file(),
+    });
+    let inference = match services.inference().await {
+        Ok(inference) => inference,
+        Err(error) => return Ok(Action::Unavailable(error)),
+    };
+    let answer = inference
+        .complete(
+            &[
+                CompletionMessage::system(intent::INSTRUCTION),
+                CompletionMessage::user(&payload.to_string()),
+            ],
+            CompletionOptions::standard(true),
+        )
+        .await;
+    let output = match answer {
+        Ok(output) => output,
+        Err(error) => return Ok(Action::Unavailable(error)),
+    };
+    Ok(match intent::parse(&output) {
+        Some(Intent::Reminder { text, when }) => match intent::plan(text, when, m.date, &zone) {
+            Ok((reminder, due)) => Action::Store(Entry {
+                kind: Kind::Reminder,
+                receipt: format!(
+                    "Reminder set for {}: {}",
+                    reminder.describe(due),
+                    reminder.text
+                ),
+                payload: serde_json::to_string(&reminder)?,
+                due_at: Some(due),
+            }),
+            Err(problem) => Action::Say(problem),
+        },
+        Some(Intent::Fact { subject, fact }) => {
+            let subject = subject.trim();
+            let fact = fact.trim();
+            if subject.is_empty()
+                || subject.len() > SUBJECT_LIMIT
+                || subject.chars().any(char::is_control)
+                || fact.is_empty()
+                || fact.len() > FACT_LIMIT
+                || fact.chars().any(char::is_control)
+                || (!mentions(request, subject)
+                    && !reply_author
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(subject)))
+            {
+                return Ok(Action::Say(
+                    "Give me a short fact about someone you name in the request, or reply to their message.",
+                ));
+            }
+            Action::Store(Entry {
+                kind: Kind::Fact,
+                receipt: format!("Remembered in this chat: {subject} — {fact}"),
+                payload: serde_json::to_string(&MemberFact {
+                    chat: m.chat.id,
+                    subject: subject.into(),
+                    fact: fact.into(),
+                })?,
+                due_at: None,
+            })
+        }
+        Some(Intent::Save { text }) => return save(m, text.as_deref()),
+        Some(Intent::Note { text }) => Action::LegacyNote(text),
+        Some(Intent::Ignore) => Action::Ignore,
+        Some(Intent::Clarify) | None => Action::Say(CLARIFY),
+    })
+}
+
+fn member_label(user: &User) -> Option<String> {
+    if user.is_bot {
+        return None;
+    }
+    user.username
+        .as_ref()
+        .map(|name| format!("@{name}"))
+        .or_else(|| user.first_name.clone())
+}
+
+fn mentions(request: &str, subject: &str) -> bool {
+    let request = request.to_lowercase();
+    let subject = subject.to_lowercase();
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    request.match_indices(&subject).any(|(start, _)| {
+        !request[..start].chars().next_back().is_some_and(word)
+            && !request[start + subject.len()..]
+                .chars()
+                .next()
+                .is_some_and(word)
+    })
+}
+
+pub(crate) fn list(state: &State, chat: i64, page: i64) -> Result<String> {
+    let offset = (page - 1).saturating_mul(LIST_PAGE);
+    let items = state.list_items(chat, offset, LIST_PAGE + 1)?;
+    if items.is_empty() {
+        return Ok("No reminders, member facts, or replay items on this page.".into());
+    }
+    let mut list = format!("Manual memories in this chat (page {page}):\n");
+    for item in items.iter().take(LIST_PAGE as usize) {
+        let description = match item.kind {
+            Kind::Reminder => {
+                let reminder: Reminder = serde_json::from_str(&item.payload)?;
+                let status = match (item.due_at, item.ready_at) {
+                    (Some(due), Some(_)) => reminder.describe(due),
+                    (Some(_), None) => "delivery failed".into(),
+                    (None, _) => "sent".into(),
+                };
+                format!("Reminder ({status}): {}", byte_prefix(&reminder.text, 120))
+            }
+            Kind::Fact => {
+                let fact = MemberFact::load(item)?;
+                format!(
+                    "Member fact ({}): {}",
+                    fact.subject,
+                    byte_prefix(&fact.fact, 120)
+                )
+            }
+            Kind::Replay => {
+                let saved: SavedContent = serde_json::from_str(&item.payload)?;
+                format!("Replay: {}", byte_prefix(saved.preview(), 120))
+            }
+        };
+        writeln!(
+            list,
+            "m{} — {}",
+            item.id,
+            description.replace(['\n', '\r'], " ")
+        )
+        .unwrap();
+    }
+    if items.len() > LIST_PAGE as usize {
+        writeln!(list, "More: /memory items {}", page + 1).unwrap();
+    }
+    list.push_str("Remove one with /memory forget m<number>.");
+    Ok(list)
+}
+
+pub(crate) async fn replay(state: &State, telegram: &Telegram, m: &Message) -> Result<()> {
+    let Some(item) = state.sample_item(m.chat.id, Kind::Replay)? else {
+        return Ok(());
+    };
+    let content: SavedContent =
+        serde_json::from_str(&item.payload).context("decode saved content")?;
+    let sent = content.replay(telegram, m).await?;
+    state.bind_memory_message(m.chat.id, item.id, sent.message_id)
+}
+
+pub(crate) async fn run_scheduler(
+    state: &State,
+    telegram: &Telegram,
+    now: impl Fn() -> i64,
+) -> Result<()> {
+    loop {
+        let Some(item) = state.next_reminder()? else {
+            state.reminders_changed().await;
+            continue;
+        };
+        let delay = item.ready_at.unwrap().saturating_sub(now());
+        if delay > 0 {
+            // Recheck the wall clock even if NTP or the host moves it while we sleep.
+            tokio::select! {
+                () = state.reminders_changed() => {},
+                () = tokio::time::sleep(Duration::from_secs(delay.min(60) as u64)) => {},
+            }
+        } else {
+            deliver_reminder(state, telegram, &item, &now).await?;
+        }
+    }
+}
+
+pub(crate) async fn deliver_reminder(
+    state: &State,
+    telegram: &Telegram,
+    item: &Item,
+    now: impl Fn() -> i64,
+) -> Result<()> {
+    let reminder: Reminder = serde_json::from_str(&item.payload).context("decode reminder")?;
+    if !state.reminder_is_current(item)? {
+        return Ok(());
+    }
+    let mut body = message_payload(item.chat_id, item.thread_id, None);
+    body["text"] = json!(reminder.text);
+    body["link_preview_options"] = json!({"is_disabled": true});
+    let delivery = match telegram.call::<SentMessage>("sendMessage", &body).await {
+        Ok(sent) => Delivery::Sent {
+            message_id: sent.message_id,
+            next_due: reminder.next_after(now().max(item.due_at.unwrap())),
+        },
+        Err(error) => {
+            tracing::warn!(memory_id = item.id, %error, "could not deliver reminder");
+            match error.code() {
+                Some(429) => Delivery::Retry {
+                    ready_at: now()
+                        .saturating_add(error.retry_after().unwrap_or(60).clamp(1, 3600) as i64),
+                },
+                Some(400..=499) => Delivery::Failed,
+                _ => Delivery::Retry {
+                    ready_at: now().saturating_add(60),
+                },
+            }
+        }
+    };
+    state.finish_reminder(item, delivery)
+}

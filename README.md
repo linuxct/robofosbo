@@ -40,7 +40,7 @@ Plain-text triggers, stickers, Bottom decoding, `/repeat`, and local media comma
 | `FOSCBOT_TAKE_OVER_WEBHOOK` | `1` permits removing an existing webhook without dropping pending updates. Leave unset during normal operation. |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | Set both to enable AI. To disable inference, omit all `OPENAI_*` keys. |
 | `OPENAI_BASE_URL` | Optional HTTPS OpenAI-compatible API base ending at the API prefix (e.g. `https://api.openai.com/v1`). |
-| `OPENAI_REASONING_EFFORT` | Optional reasoning effort for models that support it. Use `none` with FOSC’s `gemma4` so hidden reasoning cannot consume the answer budget. Leave unset to use the provider default. |
+| `OPENAI_REASONING_EFFORT` | Optional reasoning effort for models that support it. Use `none` with FOSC’s Gemma 4 so hidden reasoning cannot consume the answer budget. Leave unset to use the provider default. |
 | `GIPHY_API_KEY` | Enables `/gif`; search terms are sent to Giphy. |
 | `RUST_LOG` | Optional tracing filter; defaults to `foscbot=info`. |
 
@@ -52,7 +52,7 @@ The [Container image workflow](https://github.com/linuxct/robofosbo/actions/work
 
 Prerequisites: a K3s cluster with the `local-path` StorageClass, an Argo CD installation in namespace `argocd`, and `kubectl` pointing at that cluster. Confirm the image workflow succeeded before syncing. The Git repository is public; no Argo CD repository credential is needed.
 
-1. **Runtime secrets.** Create the namespace and `robofosbo-env` Secret from a private `KEY=value` file outside Git. Set `TELEGRAM_TOKEN` at minimum. For FOSC Gemma 4, also set `OPENAI_API_KEY`, `OPENAI_MODEL=gemma4`, `OPENAI_BASE_URL=https://ai.fosc.cloud/v1`, and `OPENAI_REASONING_EFFORT=none`. Optional keys are listed above. Leave `FOSCBOT_DATA` and `FOSCBOT_ASSETS` unset to use the deployment's `/data` and `/app/assets`.
+1. **Runtime secrets.** Create the namespace and `robofosbo-env` Secret from a private `KEY=value` file outside Git. Set `TELEGRAM_TOKEN` at minimum. For FOSC Gemma 4, also set `OPENAI_API_KEY`, `OPENAI_MODEL=crstian-gemma4` (or the ID your key sees at `/v1/models`), `OPENAI_BASE_URL=https://ai.fosc.cloud/v1`, and `OPENAI_REASONING_EFFORT=none`. Optional keys are listed above. Leave `FOSCBOT_DATA` and `FOSCBOT_ASSETS` unset to use the deployment's `/data` and `/app/assets`.
 
    ```sh
    kubectl create namespace robofosbo --dry-run=client -o yaml | kubectl apply -f -
@@ -130,6 +130,16 @@ The rewrite does not connect to the legacy PostgreSQL database. To recover chat-
 - `/invent <name> [prompt]` creates a chat-scoped phantom persona. Use `/invent /forecast Give an absurd weather report with unbleeped swearing` and then `/forecast train delays`. Each call writes a fresh reply using the saved prompt or generated persona as inspiration and the current arguments or quoted message as context. Older phantoms work the same way without having to recreate them. Use `/repeat` for literal text. With `/phantoms on`, an unknown command like `/snackrate pizza` can invent a persona and reply when Telegram delivers it to Fosbo. Phantoms write fictional replies, not settings or actions; declined inventions aren't saved. `/phantoms off` stops automatic creation without removing saved commands. `/aliases` lists imported and generated commands. `/purgephantoms` deletes generated commands in the current chat only; `/purgephantoms /name` removes one.
 - **Private cross-chat insight** is on by default for messages you send Fosbo, not the rest of the group conversation. It builds a private summary from samples sent to the AI provider. `/insight on` also includes your unaddressed messages where Fosbo can see them. View or refresh the summary in a DM, or use `/insight yolo` to display it in a group. `/insight personalize on` in a DM separately opts your AI replies into using that summary; `/insight personalize off` stops that use. `/insight off` disables both kinds of user memory and erases what Fosbo saved.
 - Don't save secrets. The inference provider receives context that applies to the turn and may retain it; clearing local data does not delete provider copies. Fosbo has no executable commands or model tools. GIF search uses a separate `GIPHY_API_KEY`; `/quote` and `/matalo` use their original public services.
+
+## Manual chat memory
+
+- **Reminders:** `Fosbo, remind me to check the oven in a few minutes` schedules one message. `Fosbo, remember the birthday for @friend on 26 September` schedules a yearly reminder. The bot confirms the exact time; date-only reminders use 09:00. `/memory timezone Europe/Madrid` sets the chat's default for new reminders (UTC until changed). Existing reminders keep their time zone. Forum reminders go to the original topic. If Fosbo is offline, it catches up on pending reminders when it restarts, sending a missed yearly reminder once rather than replaying each missed year.
+- Telegram rate limits and connection failures are retried. A reminder can be delivered twice if Telegram accepted it but the bot didn't receive the acknowledgment. Permanent delivery errors appear in `/memory items`.
+- **Facts about members:** `Fosbo, remember that @friend is the square man`. Fosbo may draw on one saved fact in an ordinary contextual reply if it's relevant, not on every turn. These are shared chat anecdotes, separate from private `/insight`.
+- **Saved text and media:** Reply `Fosbo, save this` to a message, or say it first and send the item within five minutes in the same topic. Fosbo stores text, stickers, GIFs, videos, photos, and other common Telegram files using their reusable file IDs; it won't save content Telegram marks as protected. In about one in 200 eligible replies, Fosbo picks a saved item from that chat and sends it afterward. `/ambient off` disables replays; `/conversation off` also stops member facts being used in replies.
+- **Forget:** Reply `Fosbo, forget this` to a reminder, a replay, a reply that used a member fact, or a save confirmation. Fosbo removes that item, including future occurrences, not the previously posted Telegram messages. `/memory items` lists items, and `/memory forget m<number>` removes one by ID from this chat. `/reset` leaves saved items alone; `/clear` erases them. All of these items stay in `foscbot.sqlite3`, scoped to the chat that created them.
+
+Natural-language reminders and member facts use the configured inference provider. `/memory add <request>` explicitly asks for interpretation; `/memory save` and reply-based forgetting also work without inference.
 
 ## Development
 

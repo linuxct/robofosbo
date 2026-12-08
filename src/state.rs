@@ -5,6 +5,9 @@ use rusqlite::{
     Connection, OptionalExtension, params,
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
+use tokio::sync::Notify;
+
+pub(crate) mod memory;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Setting {
@@ -153,12 +156,13 @@ pub(crate) struct ChatMemory {
     pub(crate) notes: Vec<(i64, String)>,
 }
 
-pub(crate) struct State(Mutex<Connection>);
+pub(crate) struct State(Mutex<Connection>, Notify);
 
 impl State {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path).context("open bot state database")?;
         db.busy_timeout(Duration::ZERO)?;
+        db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS chat_timers (
             chat_id INTEGER NOT NULL,
@@ -198,7 +202,8 @@ impl State {
         DELETE FROM chat_timers WHERE until <= unixepoch();
         DELETE FROM chat_corruption WHERE until > 0 AND until <= unixepoch();"
         ))?;
-        Ok(Self(Mutex::new(db)))
+        memory::create_tables(&db)?;
+        Ok(Self(Mutex::new(db), Notify::new()))
     }
 
     pub(crate) fn active(&self, chat: i64, setting: Setting, now: i64) -> Result<bool> {
@@ -392,7 +397,9 @@ impl State {
             "DELETE FROM chat_modes WHERE chat_id = ?1 AND mode IN (?2, ?3)",
             params![chat, Mode::Unhinged.name(), Mode::Banter.name()],
         )?;
+        memory::reset(&tx, chat)?;
         tx.commit()?;
+        self.1.notify_one();
         Ok(())
     }
 
@@ -479,7 +486,9 @@ impl State {
         )?;
         tx.execute("DELETE FROM chat_corruption WHERE chat_id = ?1", [old])?;
         Self::migrate_memory(&tx, old, new)?;
+        memory::migrate(&tx, old, new)?;
         tx.commit()?;
+        self.1.notify_one();
         Ok(())
     }
 
