@@ -44,6 +44,37 @@ pub(super) fn inferred_intent(request: &str) -> Value {
     }
 }
 
+pub(super) fn inferred_inventory(request: &Value) -> Value {
+    if request["question"] == "Show me what's saved" {
+        return json!({"opening": "A suspicious extra drawer!", "entries": [["m999", "A fake memory"]]});
+    }
+    let entries: Vec<_> = request["memory_inventory"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let detail = row["detail"].as_str().unwrap();
+            let copy = match detail {
+                "" => "I answer to that in this corner of the internet.".to_owned(),
+                "The printer is haunted." => {
+                    "The printer's haunting is still on the books.".to_owned()
+                }
+                "is the square man" => {
+                    "Our resident square man remains in the geometry files.".to_owned()
+                }
+                "Check the oven." => "I've penciled in an oven inspection.".to_owned(),
+                "The other chat collects rubber ducks." if request["language"] == "Spanish" => {
+                    "Los patitos de goma ya tienen su propio cajón.".to_owned()
+                }
+                "Sticker" => "A sticker awaits its dramatic comeback.".to_owned(),
+                other => format!("Filed under: {other}"),
+            };
+            json!([row["id"], copy])
+        })
+        .collect();
+    json!({"opening": "The memory drawer creaked open.", "entries": entries})
+}
+
 fn timestamp(date: &str) -> i64 {
     DateTime::parse_from_rfc3339(date).unwrap().timestamp()
 }
@@ -414,5 +445,135 @@ async fn saved_text_and_telegram_files_replay_only_in_the_saving_chat() -> Resul
         assert!(!messages.contains("Saved **exactly**"));
         assert!(!messages.contains("only this bit"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn natural_memory_recall_retells_only_the_current_chat_inventory() -> Result<()> {
+    let (bot, peer) = setup_with_ai(true).await?;
+    let (chat, other, topic) = (-430, -431, 14);
+    bot.state.set_nickname(chat, "Chafa")?;
+    bot.state.remember_note(chat, "The printer is haunted.")?;
+    bot.state
+        .remember_note(other, "The other chat collects rubber ducks.")?;
+    bot.profiles
+        .remember_local(chat, 7, "I keep a spare key in the red toolbox.")?;
+    bot.handle(update(
+        1,
+        message(1, chat, 7, "Chafa, remember @linuxct is the square man"),
+    ))
+    .await?;
+    let mut reminder = message(
+        2,
+        chat,
+        7,
+        "Fosbo, remind me to check the oven in a few minutes",
+    );
+    reminder["date"] = json!(timestamp("2027-09-25T18:15:00Z"));
+    bot.handle(update(2, reminder)).await?;
+    let mut save = message(3, chat, 7, "Fosbo, save this");
+    save["reply_to_message"] =
+        json!({"message_id":50, "sticker":{"file_id":"inventory-file-secret"}});
+    bot.handle(update(3, save)).await?;
+
+    bot.handle(topic_update(
+        4,
+        chat,
+        8,
+        topic,
+        "Fosbo, what are your memories?",
+    ))
+    .await?;
+    let (sent, reply) = last_send(&peer);
+    assert_eq!(reply["message_thread_id"], topic);
+    let text = reply["text"].as_str().unwrap();
+    for line in [
+        "The memory drawer creaked open.",
+        "name — Nickname (Chafa): I answer to that in this corner of the internet.",
+        "1 — Note: The printer's haunting is still on the books.",
+        "m1 — Member fact (@linuxct): Our resident square man remains in the geometry files.",
+        "m2 — Reminder (2027-09-25 18:18:00 +00:00 UTC): I've penciled in an oven inspection.",
+        "m3 — Replay: A sticker awaits its dramatic comeback.",
+    ] {
+        assert!(text.contains(line), "missing {line:?} from {text:?}");
+    }
+    let mut follow = message(5, chat, 8, "Show me what's saved");
+    follow["reply_to_message"] = json!({"message_id":sent, "from":{"id":88,"is_bot":true}});
+    bot.handle(update(5, follow)).await?;
+    let fallback = last_send(&peer).1;
+    let fallback = fallback["text"].as_str().unwrap();
+    assert!(fallback.contains("m1 — Member fact (@linuxct): is the square man"));
+    assert!(fallback.contains("m3 — Replay: Sticker"));
+    assert!(!fallback.contains("m999"));
+
+    bot.handle(update(
+        6,
+        message(6, other, 7, "Fosbo, ¿qué tienes guardado?"),
+    ))
+    .await?;
+    let reply = last_send(&peer).1;
+    let reply = reply["text"].as_str().unwrap();
+    assert!(reply.contains("patitos de goma"));
+    assert!(!reply.contains("square man"));
+    let inventories: Vec<Value> = peer
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.method == "completion")
+        .filter_map(|call| {
+            let body = call.json();
+            let input: Value =
+                serde_json::from_str(body["messages"].as_array()?.last()?["content"].as_str()?)
+                    .ok()?;
+            input["memory_inventory"].is_array().then_some(input)
+        })
+        .collect();
+    let [same_chat, _, other_chat] = inventories.as_slice() else {
+        panic!("expected three inventory requests");
+    };
+    let same_chat = same_chat.to_string();
+    for secret in ["red toolbox", "rubber ducks", "inventory-file-secret"] {
+        assert!(!same_chat.contains(secret));
+    }
+    assert!(!other_chat.to_string().contains("@linuxct"));
+
+    bot.state.set_mode(chat, Mode::Conversation, false)?;
+    bot.handle(update(
+        7,
+        message(7, chat, 8, "Chafa, what do you remember?"),
+    ))
+    .await?;
+    assert!(
+        last_send(&peer).1["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Chat context is off.")
+    );
+    bot.handle(update(8, message(8, chat, 8, "/memory items")))
+        .await?;
+    assert!(
+        last_send(&peer).1["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Manual memories in this chat (page 1):\nm3 — Replay: Sticker")
+    );
+
+    bot.state.set_mode(chat, Mode::Conversation, true)?;
+    for number in 0..8 {
+        let saved = json!({"kind":"text", "text":format!("Saved line {number}")});
+        bot.state
+            .save_item(chat, None, Kind::Replay, &saved.to_string(), None)?;
+    }
+    bot.handle(update(
+        9,
+        message(9, chat, 8, "Fosbo, list your saved memories"),
+    ))
+    .await?;
+    let page = last_send(&peer).1;
+    let page = page["text"].as_str().unwrap();
+    assert!(page.contains("m2 — Reminder"));
+    assert!(!page.contains("m1 — Member fact"));
+    assert!(page.ends_with("More saved items: /memory items 2"));
     Ok(())
 }

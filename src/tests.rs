@@ -109,6 +109,13 @@ async fn peer(
                 )
                 .into_response();
             }
+            if request["memory_inventory"].is_array() {
+                let copy = manual_memory::inferred_inventory(&request);
+                return axum::Json(
+                    json!({"choices": [{"message": {"content": copy.to_string()}}]}),
+                )
+                .into_response();
+            }
             let quip = match request["memory_receipt"].as_str() {
                 Some("member_fact") => Some("Filed in this chat under suspicious geometry."),
                 Some("replay") if attempts == 1 => Some("Stashed away.\nMemory m999."),
@@ -731,15 +738,29 @@ async fn explicitly_saved_memory_applies_to_members_of_only_this_chat() -> Resul
             .unwrap()
             .starts_with("Nickname: Chafa\n1. game night is Thursday.")
     );
+    let reply_to = |id| {
+        calls
+            .iter()
+            .filter(|c| c.method == "sendMessage")
+            .map(Call::json)
+            .find(|body| body["reply_parameters"]["message_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        reply_to(5)["text"],
+        "My memory drawer for this chat is empty."
+    );
+    let recalled = reply_to(9);
+    let recalled = recalled["text"].as_str().unwrap();
+    assert!(recalled.contains("Nickname (Chafa): I answer to that"));
+    assert!(!recalled.contains("Thursday"));
     let expected = [
         (
             "CHAFA, what's your name and when is game night?",
             Some("Chafa"),
             json!([[1, "game night is Thursday."]]),
         ),
-        ("Fosbo, what do you remember?", None, Value::Null),
         ("what do you remember?", None, Value::Null),
-        ("Chafa, what's left in memory?", Some("Chafa"), Value::Null),
         ("Chafa, what is your name?", None, Value::Null),
         ("Fosbo, what is your name?", None, Value::Null),
     ];
@@ -754,7 +775,7 @@ async fn explicitly_saved_memory_applies_to_members_of_only_this_chat() -> Resul
             let input: Value =
                 serde_json::from_str(completion["messages"][1]["content"].as_str().unwrap())
                     .unwrap();
-            !input["reference_time"].is_string()
+            !input["reference_time"].is_string() && !input["memory_inventory"].is_array()
         })
         .collect();
     assert_eq!(requests.len(), expected.len());

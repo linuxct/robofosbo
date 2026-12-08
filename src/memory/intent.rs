@@ -96,7 +96,7 @@ fn empty_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Err
     Empty::deserialize(deserializer).map(|_| ())
 }
 
-pub(super) fn parse(text: &str) -> Option<Intent> {
+pub(super) fn json_body(text: &str) -> Option<&str> {
     let mut json = text.trim_matches([' ', '\n', '\r', '\t']);
     if let Some(fenced) = json.strip_prefix("```") {
         let (language, rest) = fenced.split_once('\n')?;
@@ -110,7 +110,11 @@ pub(super) fn parse(text: &str) -> Option<Intent> {
         }
         json = body;
     }
-    let mut decoder = serde_json::Deserializer::from_str(json);
+    Some(json)
+}
+
+pub(super) fn parse(text: &str) -> Option<Intent> {
+    let mut decoder = serde_json::Deserializer::from_str(json_body(text)?);
     let intent = object(&mut decoder).ok()?;
     decoder.end().ok()?;
     Some(intent)

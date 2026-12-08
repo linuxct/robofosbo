@@ -159,6 +159,7 @@ static HELP: LazyLock<String> = LazyLock::new(|| {
         "Tell Fosbo “your name is Chafa” or “remember that game night is Thursday” to save facts for this chat. ",
         "Say “Fosbo, remind me to check the oven in a few minutes” or “Fosbo, remember @friend's birthday on 26 September”. ",
         "Reply “Fosbo, save this” to text or media, or say it first and send the item next. Reply “Fosbo, forget this” to a memory or reminder to remove it. /memory items lists these items. ",
+        "Ask “Fosbo, what are your memories?” for my rendition of what's saved in this chat. ",
         "Fosbo learns from messages you send it and keeps that memory in this chat. Say “Fosbo, remember that I prefer Fedora” to save your own fact immediately. ",
         "Use /insight local show to see it, or /insight local off to erase your in-chat user memories and opt out of room samples. ",
         "Private cross-chat insight is on by default for messages you send Fosbo. Samples go to the AI provider; /insight off stops learning and erases saved insight and in-chat user memory. Using private insight in your replies is a separate opt-in. ",

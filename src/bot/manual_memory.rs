@@ -6,7 +6,10 @@ use super::{
 };
 use crate::{
     memory::{self, Action, Receipt, Request},
-    state::memory::{Capture, LIMIT, Pending},
+    state::{
+        Mode,
+        memory::{Capture, LIMIT, Pending},
+    },
     telegram::{Message, SentMessage},
 };
 
@@ -53,6 +56,16 @@ impl Bot {
         let direct = match request {
             Request::Forget => {
                 self.forget_manual_memory(m, None).await?;
+                return Ok(true);
+            }
+            Request::Recall(question) => {
+                if self.state.enabled(m.chat.id, Mode::Conversation)? {
+                    let reply =
+                        memory::recall(&self.state, &self.services, m.chat.id, question).await?;
+                    self.text(m, &reply).await?;
+                } else {
+                    self.text(m, "Chat context is off. Use /memory or /memory items to see what I've saved here.").await?;
+                }
                 return Ok(true);
             }
             Request::Save(text) => memory::save(m, text)?,
