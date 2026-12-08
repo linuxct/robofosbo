@@ -141,6 +141,8 @@ The rewrite does not connect to the legacy PostgreSQL database. To recover chat-
 
 Natural-language reminders and member facts use the configured inference provider. `/memory add <request>` explicitly asks for interpretation; `/memory save` and reply-based forgetting also work without inference.
 
+Member-fact and replay confirmations can include a short AI-generated quip. The saved fact and removal instructions stay exact; replayed text and media aren't sent to inference for the confirmation. If the quip isn't available, Fosbo still confirms the save.
+
 ## Development
 
 ```sh

@@ -127,6 +127,15 @@ async fn reminders_keep_time_and_destination_after_restart_and_can_be_forgotten_
         m["is_topic_message"] = json!(true);
         bot.handle(update(id, m)).await?;
     }
+    find_send(
+        &peer,
+        "sendMessage",
+        "text",
+        concat!(
+            "Reminder set for 2027-09-26 09:00:00 +02:00 Europe/Madrid (yearly): Happy birthday, @linuxct!\n",
+            "Memory m1. Reply ‘Fosbo, forget this’ to remove it.",
+        ),
+    );
     let telegram = bot.telegram.clone();
     drop(bot);
     let state = Arc::new(State::open(&db.0)?);
@@ -220,11 +229,9 @@ async fn member_fact_is_optional_in_context_and_forgetting_its_receipt_erases_it
     m["from"]["username"] = json!("mix_lp");
     bot.handle(update(1, m)).await?;
     let (receipt, sent) = last_send(&peer);
-    assert!(
-        sent["text"]
-            .as_str()
-            .unwrap()
-            .contains("@linuxct — is the square man")
+    assert_eq!(
+        sent["text"],
+        "Filed in this chat under suspicious geometry.\n@linuxct — is the square man\nMemory m1. Reply ‘Fosbo, forget this’ to remove it."
     );
     assert!(bot.state.sample_item(other, Kind::Fact)?.is_none());
     let item = bot.state.sample_item(chat, Kind::Fact)?.unwrap();
@@ -284,9 +291,9 @@ async fn member_fact_is_optional_in_context_and_forgetting_its_receipt_erases_it
         .filter(|c| c.method == "completion")
         .map(|c| c.json())
         .collect::<Vec<_>>();
-    assert_eq!(prompts[2]["messages"].as_array().unwrap().len(), 2);
-    assert!(!prompts[2].to_string().contains("square man"));
+    assert_eq!(prompts[3]["messages"].as_array().unwrap().len(), 2);
     assert!(!prompts[3].to_string().contains("square man"));
+    assert!(!prompts[4].to_string().contains("square man"));
     bot.handle(update(
         2,
         message(2, other, 8, &format!("/memory forget m{}", item.id)),
@@ -305,7 +312,7 @@ async fn member_fact_is_optional_in_context_and_forgetting_its_receipt_erases_it
 
 #[tokio::test]
 async fn saved_text_and_telegram_files_replay_only_in_the_saving_chat() -> Result<()> {
-    let (bot, peer) = setup().await?;
+    let (bot, peer) = setup_with_ai(true).await?;
     let (chat, other, thread) = (-420, -421, 10);
     for id in [chat, other] {
         bot.state.set_mode(id, Mode::Ambient, false)?;
@@ -327,6 +334,10 @@ async fn saved_text_and_telegram_files_replay_only_in_the_saving_chat() -> Resul
     assert!(bot.state.sample_item(chat, Kind::Replay)?.is_none());
     bot.handle(topic_update(5, chat, 7, thread, "Saved **exactly**"))
         .await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        "Tucked away for a surprise cameo.\nMemory m1. Reply ‘Fosbo, forget this’ to remove it."
+    );
     bot.handle(topic_update(6, chat, 7, thread, "Not a second capture"))
         .await?;
     assert_eq!(bot.state.list_items(chat, 0, 10)?.len(), 1);
@@ -361,6 +372,12 @@ async fn saved_text_and_telegram_files_replay_only_in_the_saving_chat() -> Resul
         replied_to[kind] = json!({"file_id":token});
         m["reply_to_message"] = replied_to;
         bot.handle(update(id, m)).await?;
+        if i == 0 {
+            assert_eq!(
+                last_send(&peer).1["text"],
+                "Saved for an occasional replay.\nMemory m2. Reply ‘Fosbo, forget this’ to remove it."
+            );
+        }
         memory::replay(&bot.state, &bot.telegram, &following).await?;
         let (sent_id, body) = find_send(&peer, method, kind, &token);
         assert_eq!(body["chat_id"], chat);
@@ -385,5 +402,17 @@ async fn saved_text_and_telegram_files_replay_only_in_the_saving_chat() -> Resul
     bot.handle(update(22, quoted)).await?;
     memory::replay(&bot.state, &bot.telegram, &following).await?;
     assert_eq!(last_send(&peer).1["text"], "only this bit");
+    for call in peer
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.method == "completion")
+    {
+        let messages = call.json()["messages"].to_string();
+        assert!(!messages.contains("test-file-"));
+        assert!(!messages.contains("Saved **exactly**"));
+        assert!(!messages.contains("only this bit"));
+    }
     Ok(())
 }

@@ -5,7 +5,7 @@ use super::{
     valid_nickname,
 };
 use crate::{
-    memory::{self, Action, Request},
+    memory::{self, Action, Receipt, Request},
     state::memory::{Capture, LIMIT, Pending},
     telegram::{Message, SentMessage},
 };
@@ -121,15 +121,13 @@ impl Bot {
         match memory::capture(&self.state, m, user.id, now())? {
             Capture::Inactive => return Ok(false),
             Capture::Full => self.memory_full(m).await?,
-            Capture::Saved(id) => {
-                self.memory_receipt(m, id, "Saved for an occasional replay.")
-                    .await?
-            }
+            Capture::Saved(id) => self.memory_receipt(m, id, &Receipt::Replay).await?,
         }
         Ok(true)
     }
 
-    async fn memory_receipt(&self, m: &Message, id: i64, confirmation: &str) -> Result<()> {
+    async fn memory_receipt(&self, m: &Message, id: i64, receipt: &Receipt) -> Result<()> {
+        let confirmation = receipt.confirmation(&self.services).await;
         let body = text_payload(
             m,
             Some(m.message_id),

@@ -109,6 +109,16 @@ async fn peer(
                 )
                 .into_response();
             }
+            let quip = match request["memory_receipt"].as_str() {
+                Some("member_fact") => Some("Filed in this chat under suspicious geometry."),
+                Some("replay") if attempts == 1 => Some("Stashed away.\nMemory m999."),
+                Some("replay") => Some("Tucked away for a surprise cameo."),
+                _ => None,
+            };
+            if let Some(quip) = quip {
+                return axum::Json(json!({"choices": [{"message": {"content": quip}}]}))
+                    .into_response();
+            }
             if request["member_fact"]["subject"] == "@linuxct" {
                 return axum::Json(json!({"choices": [{"message": {"content": "[[fosbo-memory-used]]\nAsk the square man."}}]})).into_response();
             }
