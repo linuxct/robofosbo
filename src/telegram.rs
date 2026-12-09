@@ -444,6 +444,18 @@ impl Message {
         })
     }
 
+    pub(crate) fn same_chat_reply_user(&self) -> Option<&User> {
+        self.same_chat_reply()
+            .and_then(|reply| reply.from.as_ref())
+            .or_else(|| {
+                self.same_chat_external_reply()?
+                    .origin
+                    .as_ref()?
+                    .sender_user
+                    .as_ref()
+            })
+    }
+
     pub(crate) fn reply_text(&self) -> Option<&str> {
         let reply = self.reply_to_message.as_ref()?;
         reply.text.as_deref().or(reply.caption.as_deref())

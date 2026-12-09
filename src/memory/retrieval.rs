@@ -4,10 +4,11 @@ use anyhow::Result;
 use regex::Regex;
 use serde::Serialize;
 
-use super::ListedMemory;
+use super::{ListedMemory, MemberFact, identity, identity::SubjectRole, member_label};
 use crate::{
     services::{AI_INPUT_LIMIT, byte_prefix},
     state::{ChatMemory, State, memory::Kind},
+    telegram::User,
 };
 
 const MAX_MATCHES: usize = 6;
@@ -31,6 +32,8 @@ static FILLER: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) struct Matches {
     #[serde(skip)]
     pub(crate) chat_id: i64,
+    #[serde(skip)]
+    pub(crate) subject: Option<SubjectRole>,
     entries: Vec<ListedMemory>,
 }
 
@@ -53,48 +56,91 @@ pub(crate) fn search(
     question: &str,
     quote: Option<&str>,
     shared: &ChatMemory,
+    speaker: Option<&User>,
+    quote_author: Option<&User>,
 ) -> Result<Option<Matches>> {
     let question = byte_prefix(question, AI_INPUT_LIMIT);
-    if !question.contains('?') && !QUESTION.is_match(question) {
+    let subject = identity::role(question);
+    if subject.is_none() && !question.contains('?') && !QUESTION.is_match(question) {
         return Ok(None);
     }
+    let target = match subject {
+        Some(SubjectRole::Speaker) => speaker,
+        Some(SubjectRole::QuoteAuthor) => quote_author,
+        None => None,
+    }
+    .filter(|user| !user.is_bot);
+    if subject.is_some() && target.is_none() {
+        return Ok(Some(Matches {
+            chat_id,
+            subject,
+            entries: Vec::new(),
+        }));
+    }
+    let target_label = target.and_then(member_label);
     let mut terms = terms(question);
-    if terms.is_empty()
+    if subject.is_none()
+        && terms.is_empty()
         && let Some(quote) = quote
     {
         terms = self::terms(byte_prefix(quote, AI_INPUT_LIMIT));
     }
-    let semantic = CHAT_REFERENCE.is_match(question);
-    if terms.is_empty() && !semantic {
+    let semantic = subject.is_none() && CHAT_REFERENCE.is_match(question);
+    if terms.is_empty() && !semantic && target.is_none() {
         return Ok(None);
     }
 
-    let mut best: Vec<(u32, ListedMemory)> = Vec::new();
+    let mut best: Vec<((u32, u8), ListedMemory)> = Vec::new();
     for item in state.list_items(chat_id, 0, -1)? {
-        // Recent shared notes are already included in the same model request.
-        if item.kind == Kind::Note && shared.notes.iter().any(|(id, _)| *id == item.id) {
-            continue;
-        }
-        let mut entry = ListedMemory::read_item(item)?;
+        let (mut entry, identity_rank, name_offset) = if let Some(user) = target {
+            if item.kind == Kind::Fact {
+                let fact = MemberFact::load(&item)?;
+                let rank = match fact.subject_id {
+                    Some(id) if id == user.id => 3,
+                    None if identity::matches_label(user, &fact.subject) => 2,
+                    _ => continue,
+                };
+                let label = target_label.as_deref().unwrap_or(&fact.subject);
+                (
+                    ListedMemory::member_fact(item.id, label, fact.fact),
+                    rank,
+                    None,
+                )
+            } else {
+                let entry = ListedMemory::read_item(item)?;
+                let Some(offset) = identity::mention_offset(&entry.detail, user) else {
+                    continue;
+                };
+                (entry, 1, Some(offset))
+            }
+        } else {
+            // Recent shared notes are already included in an ordinary model request.
+            if item.kind == Kind::Note && shared.notes.iter().any(|(id, _)| *id == item.id) {
+                continue;
+            }
+            (ListedMemory::read_item(item)?, 0, None)
+        };
         let (score, first_hit) = score(&entry, &terms);
-        if score == 0 && (!semantic || best.first().is_some_and(|(score, _)| *score != 0)) {
+        let rank = (score, identity_rank);
+        if rank == (0, 0) && (!semantic || best.first().is_some_and(|(rank, _)| *rank != (0, 0))) {
             continue;
         }
-        if score != 0 && best.first().is_some_and(|(score, _)| *score == 0) {
+        if rank != (0, 0) && best.first().is_some_and(|(rank, _)| *rank == (0, 0)) {
             best.clear();
         }
         // Retrieval walks newest first, so ties already prefer the latest save.
-        let index = best.partition_point(|(rank, _)| *rank >= score);
+        let index = best.partition_point(|(previous, _)| *previous >= rank);
         if index < MAX_MATCHES {
             if best.len() == MAX_MATCHES {
                 best.pop();
             }
-            excerpt(&mut entry.detail, first_hit);
-            best.insert(index, (score, entry));
+            excerpt(&mut entry.detail, first_hit.or(name_offset));
+            best.insert(index, (rank, entry));
         }
     }
-    Ok((!best.is_empty()).then(|| Matches {
+    Ok((!best.is_empty() || subject.is_some()).then(|| Matches {
         chat_id,
+        subject,
         entries: best.into_iter().map(|(_, entry)| entry).collect(),
     }))
 }

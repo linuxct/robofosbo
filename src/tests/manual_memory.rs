@@ -35,6 +35,9 @@ pub(super) fn inferred_intent(request: &str) -> Value {
         "remember @linuxct is the square man" => {
             json!({"type":"fact", "subject":"@linuxct", "fact":"is the square man"})
         }
+        "remember that this person runs the radio" => {
+            json!({"type":"fact", "subject":"@permafrost", "fact":"runs the radio"})
+        }
         "remind me sometime" => json!({"type":"clarify"}),
         "remind me on 30 February" => json!({
             "type":"reminder", "text":"An impossible reminder.",
@@ -106,6 +109,43 @@ pub(super) fn inferred_forget(request: &Value) -> Value {
 pub(super) fn inferred_detail(request: &Value) -> Option<String> {
     let question = request["request"].as_str()?;
     let question = question.to_ascii_lowercase();
+    let role = if question.ends_with("who am i") || question.ends_with("¿quién soy?") {
+        Some("speaker")
+    } else if question.ends_with("who is this?") || question.ends_with("tell me about them") {
+        Some("quote_author")
+    } else {
+        None
+    };
+    if let Some(role) = role {
+        let label = (request["memory_subject"] == role)
+            .then(|| request[role].as_str())
+            .flatten();
+        let found = label.and_then(|label| {
+            let label = label.trim_start_matches('@');
+            request["recalled_memories"].as_array()?.iter().find(|row| {
+                row["label"].as_str().is_some_and(|name| {
+                    name.strip_prefix("Member fact (")
+                        .and_then(|name| name.strip_suffix(')'))
+                        .is_some_and(|name| {
+                            name.trim_start_matches('@').eq_ignore_ascii_case(label)
+                        })
+                }) || (row["label"] == "Note"
+                    && row["detail"]
+                        .as_str()
+                        .is_some_and(|note| note.starts_with(label)))
+            })
+        });
+        return Some(found.map_or_else(
+            || "I don't have that saved here.".into(),
+            |row| {
+                format!(
+                    "[[fosbo-memory-used:{}]]\n{}",
+                    row["id"].as_str().unwrap(),
+                    row["detail"].as_str().unwrap()
+                )
+            },
+        ));
+    }
     let extract: fn(&Value) -> Option<&str> = if question.ends_with("what are your pronouns?")
         || question.contains("third-person forms")
     {
@@ -121,11 +161,13 @@ pub(super) fn inferred_detail(request: &Value) -> Option<String> {
                 .then(|| entry["label"].as_str())
                 .flatten()
         }
-    } else if question.ends_with("what did you save about @linuxct?") {
+    } else if question.ends_with("what did you save about @linuxct?")
+        || question.ends_with("who is linuxct?")
+    {
         |entry| {
             entry["label"]
                 .as_str()?
-                .contains("@linuxct")
+                .ends_with("linuxct)")
                 .then(|| entry["detail"].as_str())
                 .flatten()
         }
@@ -901,5 +943,109 @@ async fn targeted_questions_recall_saved_text_outside_recent_history_only_in_tha
                 .contains("archive-file-")
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_questions_resolve_the_speaker_or_telegram_reply_author() -> Result<()> {
+    let (bot, peer) = setup_with_ai(true).await?;
+    let (chat, other) = (-450, -451);
+    for chat in [chat, other] {
+        bot.state.set_mode(chat, Mode::Ambient, false)?;
+    }
+    let linuxct = json!({"id":770001, "username":"LINUXCT", "first_name":"linuxct"});
+    let original = json!({"id":770002, "username":"permafrost", "first_name":"Iris"});
+    let renamed = json!({"id":770002, "username":"sunbeam", "first_name":"Iris"});
+    let reused = json!({"id":770003, "username":"permafrost", "first_name":"Jade"});
+    let ines = json!({"id":770004, "first_name":"Inés"});
+    let legacy = json!({"subject":"linuxct", "fact":"is the squareman"});
+    bot.state
+        .save_item(chat, None, Kind::Fact, &legacy.to_string(), None)?;
+    bot.state
+        .remember_note(chat, "Inés keeps the copper ledger.")?;
+    bot.profiles
+        .remember_local(chat, 770001, "I keep a spare key in the orange toolbox.")?;
+
+    let who = |id, chat, user: &Value, text| {
+        let mut m = message(id, chat, 7, text);
+        m["from"] = user.clone();
+        m
+    };
+    let reply = |chat, user: &Value| json!({"message_id":50, "chat":{"id":chat,"type":"supergroup"}, "from":user});
+    let mut save = who(
+        1,
+        chat,
+        &linuxct,
+        "Fosbo, remember that this person runs the radio",
+    );
+    save["reply_to_message"] = reply(chat, &original);
+    bot.handle(update(1, save)).await?;
+    assert!(
+        last_send(&peer).1["text"]
+            .as_str()
+            .unwrap()
+            .contains("@permafrost — runs the radio")
+    );
+    bot.handle(update(2, message(2, chat, 8, "/reset"))).await?;
+
+    let mut ask_self = who(3, chat, &linuxct, "Fosbo, who am I");
+    ask_self["reply_to_message"] = reply(chat, &renamed);
+    bot.handle(update(3, ask_self)).await?;
+    assert_eq!(last_send(&peer).1["text"], "is the squareman");
+
+    let mut ask_quote = who(4, chat, &renamed, "Fosbo, tell me about them");
+    ask_quote["reply_to_message"] = reply(chat, &linuxct);
+    bot.handle(update(4, ask_quote)).await?;
+    assert_eq!(last_send(&peer).1["text"], "is the squareman");
+    let target_prompt = peer
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|call| call.method == "completion")
+        .unwrap()
+        .json();
+    assert!(
+        !target_prompt["messages"]
+            .to_string()
+            .contains("orange toolbox")
+    );
+
+    let mut ask_named = who(5, chat, &ines, "Fosbo, who is linuxct?");
+    ask_named["reply_to_message"] = reply(chat, &renamed);
+    bot.handle(update(5, ask_named)).await?;
+    assert_eq!(last_send(&peer).1["text"], "is the squareman");
+    bot.handle(update(6, who(6, chat, &ines, "Fosbo, ¿quién soy?")))
+        .await?;
+    assert_eq!(last_send(&peer).1["text"], "Inés keeps the copper ledger.");
+
+    let mut via_topic_quote = who(7, chat, &linuxct, "Fosbo, who is this?");
+    via_topic_quote["external_reply"] = json!({"message_id":51,"chat":{"id":chat,"type":"supergroup"},"origin":{"type":"user","sender_user":renamed}});
+    bot.handle(update(7, via_topic_quote)).await?;
+    assert_eq!(last_send(&peer).1["text"], "runs the radio");
+
+    let mut reused_handle = who(8, chat, &linuxct, "Fosbo, who is this?");
+    reused_handle["reply_to_message"] = reply(chat, &reused);
+    bot.handle(update(8, reused_handle)).await?;
+    assert_eq!(last_send(&peer).1["text"], "I don't have that saved here.");
+    let mut cross_chat = who(9, other, &linuxct, "Fosbo, who is this?");
+    cross_chat["reply_to_message"] = reply(chat, &renamed);
+    bot.handle(update(9, cross_chat)).await?;
+    assert_eq!(last_send(&peer).1["text"], "I don't have that saved here.");
+    bot.handle(update(10, who(10, other, &linuxct, "Fosbo, who am I")))
+        .await?;
+    assert_eq!(last_send(&peer).1["text"], "I don't have that saved here.");
+    assert!(
+        peer.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.method == "completion")
+            .all(|call| {
+                let messages = call.json()["messages"].to_string();
+                !messages.contains("770002") && !messages.contains("subject_id")
+            })
+    );
     Ok(())
 }

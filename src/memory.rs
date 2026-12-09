@@ -1,8 +1,10 @@
 pub(crate) mod forget;
+mod identity;
 mod intent;
 mod media;
 mod retrieval;
 
+pub(crate) use identity::SubjectRole;
 pub(crate) use retrieval::{Matches, search};
 
 use std::{borrow::Cow, fmt::Write, sync::LazyLock, time::Duration};
@@ -24,6 +26,8 @@ use intent::{Intent, Reminder};
 use media::SavedContent;
 
 const CLARIFY: &str = "I couldn't tell what to save. Give me the message and time for a reminder, a member and a fact, or reply to something with ‘Fosbo, save this’.";
+const FACT_HINT: &str =
+    "Give me a short fact about someone you name in the request, or reply to their message.";
 const PROTECTED: &str = "Telegram marks that content as protected. I can't save it for replay.";
 const FACT_LIMIT: usize = 240;
 const SUBJECT_LIMIT: usize = 64;
@@ -215,6 +219,8 @@ pub(crate) struct MemberFact {
     #[serde(skip)]
     pub(crate) chat: i64,
     subject: String,
+    #[serde(default, skip_serializing)]
+    subject_id: Option<i64>,
     fact: String,
 }
 
@@ -225,6 +231,14 @@ impl MemberFact {
         fact.chat = item.chat_id;
         Ok(fact)
     }
+}
+
+// The stable account ID is for storage and lookup, not the inference payload.
+#[derive(Serialize)]
+struct StoredMemberFact<'a> {
+    subject: &'a str,
+    fact: &'a str,
+    subject_id: Option<i64>,
 }
 
 pub(crate) fn timezone(state: &State, chat: i64) -> Result<String> {
@@ -316,15 +330,19 @@ pub(crate) async fn interpret(
     let Some(reference_time) = intent::display_time(m.date, &zone) else {
         return Ok(Action::Say("I couldn't read the time of this request."));
     };
-    let reply = m.same_chat_reply();
-    let reply_author = reply.and_then(|r| r.from.as_ref()).and_then(member_label);
+    let author = m
+        .from
+        .as_ref()
+        .filter(|user| m.sender_chat.is_none() && !user.is_bot);
+    let reply_author = m.same_chat_reply_user().filter(|user| !user.is_bot);
+    let reply_label = reply_author.and_then(member_label);
     let payload = json!({
         "request": request,
         "reference_time": reference_time,
         "chat_timezone": zone,
-        "author": m.from.as_ref().and_then(member_label),
-        "reply_author": reply_author,
-        "has_reply": reply.is_some() || m.same_chat_external_reply().is_some(),
+        "author": author.and_then(member_label),
+        "reply_author": &reply_label,
+        "has_reply": m.same_chat_reply().is_some() || m.same_chat_external_reply().is_some(),
         "has_attachment": m.sticker.is_some() || m.media.has_file(),
     });
     let inference = match services.inference().await {
@@ -367,22 +385,33 @@ pub(crate) async fn interpret(
                 || fact.is_empty()
                 || fact.len() > FACT_LIMIT
                 || fact.chars().any(char::is_control)
-                || (!mentions(request, subject)
-                    && !reply_author
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(subject)))
             {
-                return Ok(Action::Say(
-                    "Give me a short fact about someone you name in the request, or reply to their message.",
-                ));
+                return Ok(Action::Say(FACT_HINT));
             }
+            let sender_match = author.filter(|user| identity::matches_label(user, subject));
+            let reply_match = reply_author.filter(|user| identity::matches_label(user, subject));
+            let subject_id = match (sender_match, reply_match) {
+                (Some(sender), Some(quoted)) if sender.id != quoted.id => None,
+                (Some(user), _) | (_, Some(user)) => Some(user.id),
+                (None, None) => None,
+            };
+            let subject = if mentions(request, subject) {
+                subject
+            } else if reply_match.is_some() && subject_id.is_some() {
+                reply_label
+                    .as_deref()
+                    .filter(|label| label.starts_with('@'))
+                    .unwrap_or(subject)
+            } else {
+                return Ok(Action::Say(FACT_HINT));
+            };
             Action::Store(Entry {
                 kind: Kind::Fact,
                 receipt: Receipt::Fact(format!("{subject} — {fact}")),
-                payload: serde_json::to_string(&MemberFact {
-                    chat: m.chat.id,
-                    subject: subject.into(),
-                    fact: fact.into(),
+                payload: serde_json::to_string(&StoredMemberFact {
+                    subject,
+                    fact,
+                    subject_id,
                 })?,
                 due_at: None,
             })
@@ -490,7 +519,7 @@ impl ListedMemory {
             }
             Kind::Fact => {
                 let fact = MemberFact::load(&item)?;
-                (format!("Member fact ({})", fact.subject).into(), fact.fact)
+                return Ok(Self::member_fact(item.id, &fact.subject, fact.fact));
             }
             Kind::Replay => {
                 let saved: SavedContent = serde_json::from_str(&item.payload)?;
@@ -502,6 +531,14 @@ impl ListedMemory {
             label,
             detail,
         })
+    }
+
+    fn member_fact(id: i64, subject: &str, fact: String) -> Self {
+        Self {
+            id: format!("m{id}"),
+            label: format!("Member fact ({subject})").into(),
+            detail: fact,
+        }
     }
 
     fn nickname(name: &str) -> Self {

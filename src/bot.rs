@@ -255,15 +255,7 @@ impl Bot {
         }
         let visible = without_links(text, entities);
         let quoted_bot = m
-            .same_chat_reply()
-            .and_then(|r| r.from.as_ref())
-            .or_else(|| {
-                m.same_chat_external_reply()?
-                    .origin
-                    .as_ref()?
-                    .sender_user
-                    .as_ref()
-            })
+            .same_chat_reply_user()
             .is_some_and(|user| user.id == self.me.id);
         let original = m.forward_origin.is_none();
         let tagged = tags_bot(text, entities, &self.me);
@@ -941,6 +933,7 @@ impl Bot {
         // A Telegram reply in this chat/topic can inform this turn only.
         // Stateless calls never send another participant's quoted text.
         let reply = m.same_chat_reply().filter(|_| contextual);
+        let quote_author = contextual.then(|| m.same_chat_reply_user()).flatten();
         let quote = reply.and_then(|reply| reply.text.as_deref().or(reply.caption.as_deref()));
         let style = if ask {
             Style::Ask { yapping }
@@ -964,7 +957,15 @@ impl Bot {
             if let (false, Some(shared), Invocation::Addressed { question, .. }) =
                 (literal, memory.as_ref(), invocation)
             {
-                memory::search(&self.state, chat, question, quote, shared)?
+                memory::search(
+                    &self.state,
+                    chat,
+                    question,
+                    quote,
+                    shared,
+                    requester,
+                    quote_author,
+                )?
             } else {
                 None
             };
@@ -986,7 +987,7 @@ impl Bot {
                 style,
                 ReplyContext {
                     quote,
-                    quote_author: display_name(reply.and_then(|reply| reply.from.as_ref())),
+                    quote_author: display_name(quote_author),
                     speaker: display_name(speaker),
                     speaker_id: speaker.map(|user| user.id),
                     persona: persona.as_deref(),
