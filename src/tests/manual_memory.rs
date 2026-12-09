@@ -103,6 +103,46 @@ pub(super) fn inferred_forget(request: &Value) -> Value {
     }
 }
 
+pub(super) fn inferred_detail(request: &Value) -> Option<String> {
+    let question = request["request"].as_str()?;
+    let question = question.to_ascii_lowercase();
+    let extract: fn(&Value) -> Option<&str> = if question.ends_with("what are your pronouns?")
+        || question.contains("third-person forms")
+    {
+        |entry| {
+            entry["detail"]
+                .as_str()?
+                .split_once("pronouns are ")
+                .map(|(_, value)| value)
+        }
+    } else if question.ends_with("what is the oven reminder?") {
+        |entry| {
+            (entry["detail"] == "Check the oven.")
+                .then(|| entry["label"].as_str())
+                .flatten()
+        }
+    } else if question.ends_with("what did you save about @linuxct?") {
+        |entry| {
+            entry["label"]
+                .as_str()?
+                .contains("@linuxct")
+                .then(|| entry["detail"].as_str())
+                .flatten()
+        }
+    } else {
+        return None;
+    };
+    let used = request["recalled_memories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|entry| Some((entry["id"].as_str()?, extract(entry)?)));
+    Some(match used {
+        Some((id, value)) => format!("[[fosbo-memory-used:{id}]]\n{value}"),
+        None => "I don't have that saved here.".into(),
+    })
+}
+
 fn timestamp(date: &str) -> i64 {
     DateTime::parse_from_rfc3339(date).unwrap().timestamp()
 }
@@ -737,5 +777,129 @@ async fn forgetting_unified_memories_changes_the_next_recall() -> Result<()> {
             .unwrap()
             .contains("The other chat collects rubber ducks.")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn targeted_questions_recall_saved_text_outside_recent_history_only_in_that_chat()
+-> Result<()> {
+    let (bot, peer) = setup_with_ai(true).await?;
+    let (chat, other) = (-440, -441);
+    for chat in [chat, other] {
+        bot.state.set_mode(chat, Mode::Ambient, false)?;
+    }
+    bot.handle(update(
+        1,
+        message(1, chat, 7, "Foscbot say your pronouns are L/MAO"),
+    ))
+    .await?;
+    let (said_id, said) = last_send(&peer);
+    assert_eq!(said["text"], "your pronouns are L/MAO");
+    let mut remember = message(2, chat, 7, "Foscbot, remember this");
+    remember["reply_to_message"] =
+        json!({"message_id": said_id, "text": said["text"], "from": {"id": 88, "is_bot": true}});
+    bot.handle(update(2, remember)).await?;
+    bot.handle(update(
+        3,
+        message(3, other, 8, "Fosbo, save this: Your pronouns are ze/zir"),
+    ))
+    .await?;
+    bot.handle(update(4, message(4, chat, 7, "/reset"))).await?;
+    bot.handle(topic_update(
+        5,
+        chat,
+        8,
+        41,
+        "Fosbo, which third-person forms fit you?",
+    ))
+    .await?;
+    assert_eq!(last_send(&peer).1["text"], "L/MAO");
+
+    // Newer unrelated entries push the saved line off the first inventory page.
+    for number in 0..12 {
+        let payload = json!({"kind": "attachment", "media": "photo", "file_id": format!("archive-file-{number}"), "caption": null});
+        bot.state
+            .save_item(chat, None, Kind::Replay, &payload.to_string(), None)?;
+    }
+    let mut reminder = message(
+        6,
+        chat,
+        7,
+        "Fosbo, remind me to check the oven in a few minutes",
+    );
+    reminder["date"] = json!(timestamp("2027-09-25T18:15:00Z"));
+    bot.handle(update(6, reminder)).await?;
+    bot.handle(update(
+        7,
+        message(7, chat, 7, "Fosbo, remember @linuxct is the square man"),
+    ))
+    .await?;
+    bot.handle(update(
+        8,
+        message(8, chat, 8, "Fosbo, what is the oven reminder?"),
+    ))
+    .await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        "Reminder (2027-09-25 18:18:00 +00:00 UTC)"
+    );
+    bot.handle(update(
+        9,
+        message(9, chat, 8, "Fosbo, what did you save about @linuxct?"),
+    ))
+    .await?;
+    assert_eq!(last_send(&peer).1["text"], "is the square man");
+
+    let mut question = message(10, chat, 9, "What are your pronouns?");
+    question["reply_to_message"] =
+        json!({"message_id": said_id, "from": {"id": 88, "is_bot": true}});
+    bot.handle(update(10, question)).await?;
+    let (answer_id, answer) = last_send(&peer);
+    assert_eq!(answer["text"], "L/MAO");
+    bot.handle(update(
+        11,
+        message(11, other, 9, "Fosbo, what are your pronouns?"),
+    ))
+    .await?;
+    assert_eq!(last_send(&peer).1["text"], "ze/zir");
+    bot.handle(update(
+        12,
+        message(12, chat, 9, "/ask what are your pronouns?"),
+    ))
+    .await?;
+    assert_eq!(last_send(&peer).1["text"], "I don't have that saved here.");
+    bot.state.set_mode(chat, Mode::Conversation, false)?;
+    bot.handle(update(
+        13,
+        message(13, chat, 9, "Fosbo, what are your pronouns?"),
+    ))
+    .await?;
+    assert_eq!(last_send(&peer).1["text"], "I don't have that saved here.");
+    bot.state.set_mode(chat, Mode::Conversation, true)?;
+    bot.handle(update(14, forgetting(14, chat, chat, answer_id)))
+        .await?;
+    assert_eq!(
+        last_send(&peer).1["text"],
+        "Deleted that memory in this chat."
+    );
+    bot.handle(update(
+        15,
+        message(15, chat, 9, "Fosbo, what are your pronouns?"),
+    ))
+    .await?;
+    assert_eq!(last_send(&peer).1["text"], "I don't have that saved here.");
+    for call in peer
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.method == "completion")
+    {
+        assert!(
+            !call.json()["messages"]
+                .to_string()
+                .contains("archive-file-")
+        );
+    }
     Ok(())
 }

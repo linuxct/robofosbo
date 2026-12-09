@@ -123,6 +123,10 @@ async fn peer(
                 )
                 .into_response();
             }
+            if let Some(answer) = manual_memory::inferred_detail(&request) {
+                return axum::Json(json!({"choices": [{"message": {"content": answer}}]}))
+                    .into_response();
+            }
             let quip = match request["memory_receipt"].as_str() {
                 Some("member_fact") => Some("Filed in this chat under suspicious geometry."),
                 Some("replay") if attempts == 1 => Some("Stashed away.\nMemory m999."),

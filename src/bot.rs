@@ -105,6 +105,7 @@ enum Invocation<'a> {
     Ask,
     Addressed {
         contextual: bool,
+        question: &'a str,
         banter: Option<&'a str>,
         unhinged: bool,
         literal: bool,
@@ -156,7 +157,7 @@ static HELP: LazyLock<String> = LazyLock::new(|| {
         "Tell Fosbo “your name is Chafa” or “remember that game night is Thursday” to save facts for this chat. ",
         "Say “Fosbo, remind me to check the oven in a few minutes” or “Fosbo, remember @friend's birthday on 26 September”. ",
         "Reply “Fosbo, save this” to text or media, or say it first and send the item next. Delete a saved memory by ID, by describing it, or by replying “Fosbo, forget this” to its confirmation or reminder. ",
-        "Ask “Fosbo, what are your memories?” for my rendition of what's saved in this chat. ",
+        "Ask about a specific saved detail or say “Fosbo, what are your memories?” to browse the list. ",
         "Say “Fosbo, I prefer short answers” or “Fosbo, remember that I prefer Fedora” to save a preference for your replies in this chat. ",
         "Use /insight local show to see it, or /insight local off to erase your in-chat user memories and opt out of room samples. ",
         "Private cross-chat insight is on by default for messages you send Fosbo. Samples go to the AI provider; /insight off stops learning and erases saved insight and in-chat user memory. Using private insight in your replies is a separate opt-in. ",
@@ -430,6 +431,7 @@ impl Bot {
                         prompt,
                         Invocation::Addressed {
                             contextual,
+                            question: call_text.unwrap_or(prompt),
                             banter: banter.then_some(call_text.unwrap_or(prompt)),
                             unhinged,
                             literal: repetition.is_some(),
@@ -467,6 +469,7 @@ impl Bot {
                     prompt,
                     Invocation::Addressed {
                         contextual,
+                        question: call_text.unwrap_or(prompt),
                         banter: None,
                         unhinged: false,
                         literal: repetition.is_some(),
@@ -957,7 +960,15 @@ impl Bot {
             Corruption::Villain
         };
         let addenda = contextual && !proactive && !literal;
-        let fact = if addenda && rand::random_ratio(1, 5) {
+        let recalled_memories =
+            if let (false, Some(shared), Invocation::Addressed { question, .. }) =
+                (literal, memory.as_ref(), invocation)
+            {
+                memory::search(&self.state, chat, question, quote, shared)?
+            } else {
+                None
+            };
+        let fact = if addenda && recalled_memories.is_none() && rand::random_ratio(1, 5) {
             self.state.sample_item(chat, Kind::Fact)?
         } else {
             None
@@ -983,6 +994,7 @@ impl Bot {
                     local: local.as_ref(),
                     memory: memory.as_ref(),
                     member_fact: member_fact.as_ref(),
+                    recalled_memories: recalled_memories.as_ref(),
                     banter,
                     unhinged,
                     literal,
@@ -1034,11 +1046,12 @@ impl Bot {
                 )
                 .await;
         };
-        if answer.used_member_fact
-            && let Some(item) = fact.as_ref()
-        {
-            self.state
-                .bind_memory_message(chat, item.id, sent.message_id)?;
+        if let Some(id) = answer.used_memory_id.or_else(|| {
+            fact.as_ref()
+                .filter(|_| answer.used_member_fact)
+                .map(|item| item.id)
+        }) {
+            self.state.bind_memory_message(chat, id, sent.message_id)?;
         }
         if addenda
             && rand::random_ratio(1, 200)

@@ -79,10 +79,18 @@ impl SavedContent {
         })
     }
 
-    pub(super) fn preview(&self) -> &str {
+    pub(super) fn into_preview(self) -> String {
         match self {
-            Self::Text { text } => text,
-            Self::Attachment { media, caption, .. } => caption.as_deref().unwrap_or(match media {
+            Self::Text { text }
+            | Self::Attachment {
+                caption: Some(text),
+                ..
+            } => text,
+            Self::Attachment {
+                media,
+                caption: None,
+                ..
+            } => match media {
                 MediaKind::Sticker => "Sticker",
                 MediaKind::Animation => "GIF",
                 MediaKind::Video => "Video",
@@ -91,7 +99,8 @@ impl SavedContent {
                 MediaKind::Audio => "Audio",
                 MediaKind::Voice => "Voice message",
                 MediaKind::Document => "Document",
-            }),
+            }
+            .into(),
         }
     }
 

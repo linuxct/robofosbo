@@ -1,6 +1,9 @@
 pub(crate) mod forget;
 mod intent;
 mod media;
+mod retrieval;
+
+pub(crate) use retrieval::{Matches, search};
 
 use std::{borrow::Cow, fmt::Write, sync::LazyLock, time::Duration};
 
@@ -10,9 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    services::{
-        AI_INPUT_LIMIT, CompletionMessage, CompletionOptions, ServiceError, Services, byte_prefix,
-    },
+    services::{AI_INPUT_LIMIT, CompletionMessage, CompletionOptions, ServiceError, Services},
     state::{
         State,
         memory::{Capture, Delivery, Item, Kind},
@@ -465,7 +466,18 @@ struct ListedMemory {
 
 impl ListedMemory {
     fn from_item(item: Item) -> Result<Self> {
-        let (label, mut detail) = match item.kind {
+        let preview = item.kind != Kind::Note;
+        let mut entry = Self::read_item(item)?;
+        if preview {
+            entry
+                .detail
+                .truncate(entry.detail.floor_char_boundary(LIST_PREVIEW));
+        }
+        Ok(entry)
+    }
+
+    fn read_item(item: Item) -> Result<Self> {
+        let (label, detail) = match item.kind {
             Kind::Note => (Cow::Borrowed("Note"), item.payload),
             Kind::Reminder => {
                 let reminder: Reminder = serde_json::from_str(&item.payload)?;
@@ -482,15 +494,9 @@ impl ListedMemory {
             }
             Kind::Replay => {
                 let saved: SavedContent = serde_json::from_str(&item.payload)?;
-                (
-                    Cow::Borrowed("Replay"),
-                    byte_prefix(saved.preview(), LIST_PREVIEW).to_owned(),
-                )
+                (Cow::Borrowed("Replay"), saved.into_preview())
             }
         };
-        if item.kind != Kind::Note {
-            detail.truncate(detail.floor_char_boundary(LIST_PREVIEW));
-        }
         Ok(Self {
             id: format!("m{}", item.id),
             label,
